@@ -89,15 +89,12 @@ export function applySecurityAndCorsHeaders(
 }
 
 export function getClientIp(req: IncomingMessage): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0]!.trim();
-  }
-  return req.socket?.remoteAddress || '127.0.0.1';
+  return req.socket.remoteAddress ?? 'unknown';
 }
 
 export class SlidingWindowRateLimiter {
-  private readonly buckets = new Map<string, { timestamps: number[] }>();
+  private readonly buckets = new Map<string, number[]>();
+  private nextCleanupAt = 0;
 
   constructor(
     private readonly windowMs: number,
@@ -107,21 +104,28 @@ export class SlidingWindowRateLimiter {
   consume(key: string): { allowed: boolean; remaining: number; retryAfterSec: number } {
     const now = Date.now();
     const cutoff = now - this.windowMs;
-    const entry = this.buckets.get(key) ?? { timestamps: [] };
-    entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
+    if (now >= this.nextCleanupAt) {
+      for (const [bucketKey, timestamps] of this.buckets) {
+        if (timestamps.at(-1)! <= cutoff) this.buckets.delete(bucketKey);
+      }
+      this.nextCleanupAt = now + Math.min(this.windowMs, 60_000);
+    }
 
-    if (entry.timestamps.length >= this.maxRequests) {
-      const oldest = entry.timestamps[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
-      this.buckets.set(key, entry);
+    if (!this.buckets.has(key) && this.buckets.size >= 10_000) {
+      return { allowed: false, remaining: 0, retryAfterSec: Math.max(1, Math.ceil((this.nextCleanupAt - now) / 1000)) };
+    }
+
+    const timestamps = (this.buckets.get(key) ?? []).filter((timestamp) => timestamp > cutoff);
+    if (timestamps.length >= this.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((timestamps[0]! + this.windowMs - now) / 1000));
       return { allowed: false, remaining: 0, retryAfterSec };
     }
 
-    entry.timestamps.push(now);
-    this.buckets.set(key, entry);
+    timestamps.push(now);
+    this.buckets.set(key, timestamps);
     return {
       allowed: true,
-      remaining: Math.max(0, this.maxRequests - entry.timestamps.length),
+      remaining: this.maxRequests - timestamps.length,
       retryAfterSec: 0,
     };
   }

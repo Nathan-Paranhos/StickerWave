@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
-import { createDistributionServer } from '../scripts/serve.mjs';
+import { closeDistributionServer, createDistributionServer } from '../scripts/serve.mjs';
 import { createGatewayRuntime } from '../apps/whatsapp-gateway/dist/http/server.js';
 
 class BrowserQaMockSocket {
@@ -259,8 +259,7 @@ try {
     assert.equal(cloudConvertCalled, true);
     console.log('PASS Cloud Media mode bypasses WhatsApp bot onboarding and converts via server FFmpeg');
   } finally {
-    cloudWeb.closeAllConnections?.();
-    await new Promise(resolve => cloudWeb.close(resolve));
+    await closeDistributionServer(cloudWeb);
     await cloudGw.stop();
     await rm(cloudDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -268,8 +267,7 @@ try {
   assert.deepEqual(pageErrors, []);
 } finally {
   await browser?.close();
-  webServer.closeAllConnections?.();
-  await new Promise(resolve => webServer.close(resolve));
+  await closeDistributionServer(webServer);
   await gateway.stop();
   await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   await rm(dbDir, { recursive: true, force: true }).catch(() => undefined);

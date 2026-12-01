@@ -54,7 +54,10 @@ export class StickerJobService {
   private readonly emitter = new EventEmitter();
   private readonly pendingQueue: QueuedExecution[] = [];
   private readonly activeJobs = new Map<string, QueuedExecution>();
+  private readonly runningExecutions = new Set<Promise<void>>();
   private activeCount = 0;
+  private stopping = false;
+  private stopPromise: Promise<void> | null = null;
 
   constructor(
     private readonly config: GatewayConfig,
@@ -105,6 +108,9 @@ export class StickerJobService {
   }
 
   enqueue(input: EnqueueStickerJobInput): { job: StickerSendJobSummary; deduplicated: boolean } {
+    if (this.stopping) {
+      throw new JobDomainError(503, 'GW-5030', 'O gateway está encerrando.');
+    }
     if (!this.config.enableSoundStickers) {
       throw new JobDomainError(
         503,
@@ -213,6 +219,7 @@ export class StickerJobService {
   }
 
   private pumpQueue(): void {
+    if (this.stopping) return;
     while (this.activeCount < this.config.maxParallelJobs && this.pendingQueue.length > 0) {
       const next = this.pendingQueue.shift()!;
       if (next.abortController.signal.aborted) {
@@ -221,12 +228,37 @@ export class StickerJobService {
       }
       this.activeCount += 1;
       next.started = true;
-      void this.runExecution(next).finally(() => {
-        this.activeCount -= 1;
-        this.activeJobs.delete(next.jobId);
-        this.pumpQueue();
-      });
+      const execution = this.runExecution(next);
+      this.runningExecutions.add(execution);
+      void execution.then(
+        () => this.finishExecution(next, execution),
+        (err: unknown) => {
+          this.logger.error('Unhandled sticker job execution failure.', {
+            jobId: next.jobId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          this.finishExecution(next, execution);
+        },
+      );
     }
+  }
+
+  private finishExecution(exec: QueuedExecution, execution: Promise<void>): void {
+    this.runningExecutions.delete(execution);
+    this.activeCount -= 1;
+    this.activeJobs.delete(exec.jobId);
+    this.pumpQueue();
+  }
+
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    for (const execution of this.activeJobs.values()) {
+      execution.abortController.abort(new Error('Gateway is shutting down.'));
+    }
+    this.pendingQueue.length = 0;
+    this.stopPromise = Promise.allSettled([...this.runningExecutions]).then(() => undefined);
+    return this.stopPromise;
   }
 
   private updateAndEmit(

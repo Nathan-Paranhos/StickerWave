@@ -71,6 +71,7 @@ export class AudioProcessor {
     outputOggPath: string,
     options: StickerAudioOptions & {
       maxDurationSec: number;
+      maxSourceDurationSec: number;
       kbps: number;
       leadMs?: number;
       maxAudioBytes: number;
@@ -83,13 +84,18 @@ export class AudioProcessor {
       throw new Error(`Unsupported audio/container magic signature: ${sniff.kind} (${sniff.mime})`);
     }
 
-    const probe = await this.ffmpeg.probe(inputPath);
+    const probe = await this.ffmpeg.probe(inputPath, undefined, options.signal);
     const audioStream = probe.streams?.find((s) => s.codec_type === 'audio');
     if (!audioStream) {
       throw new Error('Input media contains no audio stream.');
     }
 
-    const sourceDurationSec = Number(audioStream.duration || probe.format?.duration || 0);
+    const sourceDurationSec = Math.max(...[audioStream.duration, probe.format?.duration]
+      .map(Number)
+      .filter(Number.isFinite), 0);
+    if (sourceDurationSec > options.maxSourceDurationSec) {
+      throw new Error('Audio duration exceeds the source limit.');
+    }
     const trimStartSec = Math.max(0, (options.trimStartMs ?? 0) / 1000);
     const trimEndMs = options.trimEndMs && options.trimEndMs > 0 ? options.trimEndMs : undefined;
     const rawSpanSec =
@@ -164,7 +170,7 @@ export class AudioProcessor {
     }
 
     const [outProbe, decodeResult] = await Promise.all([
-      this.ffmpeg.probe(outputOggPath),
+      this.ffmpeg.probe(outputOggPath, undefined, options.signal),
       this.ffmpeg.run(
         ['-i', outputOggPath, '-vn', '-f', 's16le', '-ac', '1', '-ar', '8000', '-'],
         { signal: options.signal },

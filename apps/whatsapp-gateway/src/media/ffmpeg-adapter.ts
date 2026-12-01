@@ -5,6 +5,15 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+const MAX_STDERR_BYTES = 256 * 1024;
+const MAX_ALLOCATION_BYTES = 128 * 1024 * 1024;
+export const MAX_VISUAL_PIXELS = 4096 * 4096;
+const safeInputOptions = ['-protocol_whitelist', 'file,pipe', '-max_pixels', String(MAX_VISUAL_PIXELS), '-threads', '2'];
+const safeProcessOptions = ['-max_alloc', String(MAX_ALLOCATION_BYTES), '-filter_threads', '2', '-filter_complex_threads', '2'];
+
+function limitMediaInputs(args: readonly string[]): string[] {
+  return args.flatMap((arg) => arg === '-i' ? [...safeInputOptions, arg] : [arg]);
+}
 
 export interface FFmpegCapabilities {
   ready: boolean;
@@ -140,7 +149,9 @@ export class FFmpegAdapter {
     if (signal?.aborted) throw new Error('Operation aborted before starting FFmpeg.');
 
     return new Promise((resolve, reject) => {
-      const child = spawn(this.ffmpegPath, ['-hide_banner', '-nostdin', '-v', 'error', '-y', ...args], {
+      const child = spawn(this.ffmpegPath, [
+        '-hide_banner', '-nostdin', '-v', 'error', '-y', ...safeProcessOptions, ...limitMediaInputs(args),
+      ], {
         windowsHide: true,
         stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
@@ -148,6 +159,8 @@ export class FFmpegAdapter {
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let totalStdout = 0;
+      let totalStderr = 0;
+      let terminationError: Error | undefined;
       let settled = false;
 
       const finish = (err?: Error) => {
@@ -159,29 +172,41 @@ export class FFmpegAdapter {
         else resolve({ stdout: Buffer.concat(stdoutChunks), stderr: Buffer.concat(stderrChunks).toString('utf8') });
       };
 
-      const onAbort = () => {
+      const terminate = (error: Error) => {
+        if (terminationError) return;
+        terminationError = error;
         child.kill('SIGKILL');
-        finish(new Error('FFmpeg cancelled by AbortSignal.'));
       };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        finish(new FFmpegExecutionError(`FFmpeg timed out after ${timeoutMs}ms`, Buffer.concat(stderrChunks).toString('utf8')));
-      }, timeoutMs);
+      const onAbort = () => terminate(new Error('FFmpeg cancelled by AbortSignal.'));
+      const timer = setTimeout(() => terminate(
+        new FFmpegExecutionError(`FFmpeg timed out after ${timeoutMs}ms`, Buffer.concat(stderrChunks).toString('utf8')),
+      ), timeoutMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
 
       child.stdout?.on('data', (chunk: Buffer) => {
+        if (terminationError) return;
         totalStdout += chunk.length;
         if (totalStdout > MAX_BUFFER_BYTES) {
-          child.kill('SIGKILL');
-          finish(new FFmpegExecutionError('FFmpeg stdout exceeded memory budget.', ''));
+          terminate(new FFmpegExecutionError('FFmpeg stdout exceeded memory budget.', ''));
           return;
         }
         stdoutChunks.push(chunk);
       });
-      child.stderr?.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
-      child.on('error', (err) => finish(err));
+      child.stderr?.on('data', (chunk: Buffer) => {
+        const remaining = MAX_STDERR_BYTES - totalStderr;
+        if (remaining <= 0) return;
+        const retained = chunk.subarray(0, remaining);
+        stderrChunks.push(retained);
+        totalStderr += retained.length;
+      });
+      child.on('error', (err) => finish(terminationError ?? err));
       child.on('close', (code) => {
+        if (terminationError) {
+          finish(terminationError);
+          return;
+        }
         const stderr = Buffer.concat(stderrChunks).toString('utf8');
         if (code !== 0) {
           finish(new FFmpegExecutionError(`FFmpeg exited with code ${code}: ${stderr.slice(0, 500)}`, stderr, code));
@@ -201,8 +226,8 @@ export class FFmpegAdapter {
     try {
       const { stderr } = await execFileAsync(
         this.ffmpegPath,
-        ['-hide_banner', '-nostdin', '-nostats', ...args],
-        { maxBuffer: MAX_BUFFER_BYTES, timeout: timeoutMs, windowsHide: true },
+        ['-hide_banner', '-nostdin', '-nostats', ...safeProcessOptions, ...limitMediaInputs(args)],
+        { maxBuffer: MAX_STDERR_BYTES, timeout: timeoutMs, killSignal: 'SIGKILL', windowsHide: true },
       );
       return String(stderr);
     } catch (err: unknown) {
@@ -211,12 +236,13 @@ export class FFmpegAdapter {
     }
   }
 
-  async probe(filePath: string, timeoutMs = 15_000): Promise<FFmpegProbeResult> {
+  async probe(filePath: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<FFmpegProbeResult> {
     try {
       const { stdout } = await execFileAsync(
         this.ffprobePath,
-        ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', filePath],
-        { maxBuffer: MAX_BUFFER_BYTES, timeout: timeoutMs, windowsHide: true },
+        ['-v', 'error', '-max_alloc', String(MAX_ALLOCATION_BYTES), ...safeInputOptions,
+          '-show_format', '-show_streams', '-of', 'json', filePath],
+        { maxBuffer: MAX_STDERR_BYTES, timeout: timeoutMs, killSignal: 'SIGKILL', signal, windowsHide: true },
       );
       return JSON.parse(String(stdout)) as FFmpegProbeResult;
     } catch (err: unknown) {

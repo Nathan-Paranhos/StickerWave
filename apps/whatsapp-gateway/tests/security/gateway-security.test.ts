@@ -3,7 +3,32 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { loadConfig } from '../../src/config.js';
 import { createGatewayRuntime } from '../../src/http/server.js';
+
+test('production gateway configuration requires unique strong admin and session secrets', () => {
+  assert.throws(() => loadConfig({ NODE_ENV: 'production' }), /GATEWAY_ADMIN_SECRET/);
+  assert.throws(() => loadConfig({
+    NODE_ENV: 'production',
+    GATEWAY_ADMIN_SECRET: 'change-me-admin-secret-at-least-24-chars',
+    GATEWAY_SESSION_SECRET: 'a-unique-session-secret-with-more-than-32-chars',
+  }), /GATEWAY_ADMIN_SECRET/);
+  assert.throws(() => loadConfig({
+    NODE_ENV: 'production',
+    GATEWAY_ADMIN_SECRET: 'a'.repeat(32),
+  }), /GATEWAY_SESSION_SECRET/);
+  assert.throws(() => loadConfig({
+    NODE_ENV: 'production',
+    GATEWAY_ADMIN_SECRET: 'a-unique-admin-secret-with-more-than-32-chars',
+    GATEWAY_SESSION_SECRET: 'change-me-session-encryption-secret-32-chars',
+  }), /GATEWAY_SESSION_SECRET/);
+  const config = loadConfig({
+    NODE_ENV: 'production',
+    GATEWAY_ADMIN_SECRET: 'a-unique-admin-secret-with-more-than-32-chars',
+    GATEWAY_SESSION_SECRET: 'b-unique-session-secret-with-more-than-32-chars',
+  });
+  assert.equal(config.nodeEnv, 'production');
+});
 
 test('Gateway security controls enforce admin auth, strict CORS, rate limiting, SSRF blocks, and secret redaction', async (t) => {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sw-gw-sec-'));
@@ -113,7 +138,7 @@ test('Gateway security controls enforce admin auth, strict CORS, rate limiting, 
   for (let i = 0; i < 12; i++) {
     const r = await fetch(`${baseUrl}/api/v1/phones/validate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${i + 1}` },
       body: JSON.stringify({ phone: '+5511999998888' }),
     });
     if (r.status === 429) {

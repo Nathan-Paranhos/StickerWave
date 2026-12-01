@@ -87,7 +87,7 @@ export function buildOpenApiDocument(config: GatewayConfig) {
         get: { summary: 'Check recipient opt-in authorization state' },
       },
       '/api/v1/recipients/authorization-confirm': {
-        post: { summary: 'Confirm recipient authorization challenge with phone + code' },
+        post: { summary: 'Disabled; recipient must confirm by messaging the connected WhatsApp account' },
       },
       '/api/v1/stickers/send': {
         post: {

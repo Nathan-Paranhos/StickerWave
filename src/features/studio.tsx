@@ -10,11 +10,9 @@ import { errorCode, type ErrorCode } from '../locales';
 import { getDiagnosticLogs, logError, logWarn } from '../infrastructure/logger';
 import { useDraft } from './draft';
 import { ExportDialog } from './export-dialog';
-import { SendToWhatsAppModal } from './whatsapp-send-modal';
+import { PersonalStickerSend } from './personal-sticker-send';
 import { Inspector, type Tab } from './inspector';
 import { capabilities } from './pages';
-import { probeCloudGateway } from '../infrastructure/gateway';
-import type { GatewayCapabilitiesResponse } from '@stickerwave/contracts';
 import { Wavi } from './wavi';
 import { ThemeControl } from './preferences';
 import { usePreview } from './preview';
@@ -66,7 +64,6 @@ function Editor({ session, query }: { session: Session; query: string }) {
   const [exporting, setExporting] = useState(false);
   const [exportFocus, setExportFocus] = useState<'whatsapp' | 'all'>('all');
   const [sendingWa, setSendingWa] = useState(false);
-  const [gwCaps, setGwCaps] = useState<GatewayCapabilitiesResponse | null>(null);
   const [diagnostics, setDiagnostics] = useState(false);
   const [job, setJob] = useState<Job | null>(null);
   const [notice, setNotice] = useState<ErrorCode>();
@@ -104,13 +101,6 @@ function Editor({ session, query }: { session: Session; query: string }) {
   }
   const preview = usePreview(project, assets, report);
 
-  useEffect(() => {
-    let active = true;
-    void probeCloudGateway().then((probe) => {
-      if (active && probe) setGwCaps(probe.capabilities);
-    });
-    return () => { active = false; };
-  }, []);
 
   useEffect(() => {
     const network = () => setOffline(!navigator.onLine);
@@ -421,7 +411,8 @@ function Editor({ session, query }: { session: Session; query: string }) {
         <button className="language studio-lang" aria-label={`${locale.toUpperCase()} · ${copy.language}`} onClick={toggleLanguage}><Globe2 size={16} />{locale === 'pt' ? 'PT' : 'EN'}</button>
         <button className="icon-button studio-logout" title={copy.signOut} aria-label={copy.signOut} onClick={() => void draft.drain().then(() => logout())}><LogOut size={17} /></button>
         <Link className="icon-button studio-wa-config" href="/whatsapp" title={copy.whatsappConfigure} aria-label={copy.whatsappConfigure} onClick={event => { if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); void draft.drain().then(() => navigate('/whatsapp')); } }}><MessageCircle size={18} /></Link>
-        <button className="button button-outline wa-send-header-btn" aria-label={gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled ? copy.waCloudWhatsAppAction : copy.waSendButton} title={gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled ? copy.waCloudWhatsAppAction : copy.waSendButton} onClick={() => { preview.halt(); if (gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled) { setExportFocus('whatsapp'); setExporting(true); } else setSendingWa(true); }} disabled={!haveComposition || Boolean(job)}><Send size={17} /><span>{gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled ? copy.waCloudWhatsAppAction : copy.waSendButton}</span></button>
+        <button className="button button-outline wa-send-header-btn" aria-label={copy.waSendButton} title={copy.waSendButton}
+          onClick={() => { preview.halt(); setSendingWa(true); }} disabled={!haveComposition || Boolean(job)}><Send size={17} /><span>{copy.waSendButton}</span></button>
         <button className="button button-green export-button" onClick={() => { preview.halt(); setExportFocus('all'); setExporting(true); }} disabled={!haveComposition || Boolean(job)}><Download size={18} />{copy.export}</button>
       </div>
     </header>
@@ -485,9 +476,7 @@ function Editor({ session, query }: { session: Session; query: string }) {
           </button>
           <button type="button" className="studio-step cta" disabled={!haveComposition || Boolean(job)} onClick={() => {
             preview.halt();
-            if (gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled) { setExportFocus('whatsapp'); setExporting(true); }
-            else if (gwCaps?.whatsappBotEnabled) setSendingWa(true);
-            else { setExportFocus('whatsapp'); setExporting(true); }
+            setSendingWa(true);
           }}>
             <Send size={13} />
             <span>{copy.studioStep3}</span>
@@ -529,8 +518,8 @@ function Editor({ session, query }: { session: Session; query: string }) {
             </div>
             {previewMode === 'whatsapp' && haveComposition && <div className="whatsapp-bubble-meta">
               <span>{copy.tapToPlaySticker}</span>
-              <button type="button" className="button button-green button-small" onClick={() => { preview.halt(); if (gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled) { setExportFocus('whatsapp'); setExporting(true); } else setSendingWa(true); }}>
-                <Send size={15} />{gwCaps?.cloudMediaEnabled && !gwCaps.whatsappBotEnabled ? copy.waCloudWhatsAppAction : copy.waSendButton}
+              <button type="button" className="button button-green button-small" onClick={() => { preview.halt(); setSendingWa(true); }}>
+                <Send size={15} />{copy.waSendButton}
               </button>
             </div>}
           </div>
@@ -607,7 +596,8 @@ function Editor({ session, query }: { session: Session; query: string }) {
     </div>
     {library && <Modal title={copy.catalogTitle} close={() => setLibrary(false)} className="library-modal"><SoundLibrary select={sound => void choose(sound)} /></Modal>}
     {exporting && <ExportDialog project={project} assets={assets} frame={preview.position} initialFocus={exportFocus} onOpenSendModal={() => { setExporting(false); setSendingWa(true); }} close={() => setExporting(false)} />}
-    {sendingWa && <SendToWhatsAppModal project={project} assets={assets} close={() => setSendingWa(false)} onFallbackLocalExport={() => { setSendingWa(false); setExportFocus('whatsapp'); setExporting(true); }} />}
+    {sendingWa && <PersonalStickerSend project={project} assets={assets} close={() => setSendingWa(false)}
+      openExport={() => { setSendingWa(false); setExportFocus('whatsapp'); setExporting(true); }} />}
     {diagnostics && <Modal title={copy.diagnostic} close={() => setDiagnostics(false)}>
       <p>{copy.noUpload}</p>
       <dl className="capabilities">{Object.entries(capabilities()).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ? copy.supported : copy.unavailable}</dd></div>)}</dl>

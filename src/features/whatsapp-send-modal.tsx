@@ -26,7 +26,6 @@ import { DiagnosticLogsBox, Modal, Notice } from '../app/shared';
 import { logError, logWarn } from '../infrastructure/logger';
 import {
   cancelStickerJob,
-  confirmRecipientAuthorizationCode,
   fetchGatewayCapabilities,
   fetchGatewayReady,
   GatewayClientError,
@@ -64,7 +63,6 @@ export function SendToWhatsAppModal({
   const [validation, setValidation] = useState<PhoneValidationResult | null>(null);
   const [authorized, setAuthorized] = useState(false);
   const [challenge, setChallenge] = useState<RecipientAuthorizationChallenge | null>(null);
-  const [manualCode, setManualCode] = useState('');
   const [capabilities, setCapabilities] = useState<GatewayCapabilitiesResponse | null>(null);
   const [ready, setReady] = useState<GatewayReadyResponse | null>(null);
   const [gatewayState, setGatewayState] = useState<'checking' | 'online' | 'unconfigured' | 'offline'>('checking');
@@ -230,29 +228,8 @@ export function SendToWhatsAppModal({
     try {
       const status = await getRecipientAuthorizationStatus(validation.e164);
       setAuthorized(status.authorized);
-      if (!status.authorized && manualCode.trim().length >= 4) {
-        const confirmed = await confirmRecipientAuthorizationCode(validation.e164, manualCode.trim());
-        setAuthorized(confirmed.authorized);
-      }
     } catch (err) {
-      logWarn('wa-send', 'manual_code_confirm_failed', { detail: err });
-      setError(err instanceof Error ? err.message : copy.waSendAuthNotConfirmed);
-    } finally {
-      setCheckingPhone(false);
-    }
-  }
-
-  async function handleConfirmManualCode(e: React.FormEvent) {
-    e.preventDefault();
-    if (!validation?.e164 || !manualCode.trim()) return;
-    setCheckingPhone(true);
-    setError(null);
-    try {
-      const res = await confirmRecipientAuthorizationCode(validation.e164, manualCode.trim());
-      setAuthorized(res.authorized);
-      if (res.authorized) setChallenge(null);
-    } catch (err) {
-      logWarn('wa-send', 'manual_code_confirm_failed', { detail: err });
+      logWarn('wa-send', 'authorization_status_check_failed', { detail: err });
       setError(err instanceof Error ? err.message : copy.waSendAuthNotConfirmed);
     } finally {
       setCheckingPhone(false);
@@ -498,7 +475,6 @@ export function SendToWhatsAppModal({
           <strong>{copy.waSendOptInTitle}</strong>
           <p>{challenge.instructions}</p>
           <div className="wa-code-banner">
-            <code>{challenge.code}</code>
             {challenge.waMeUrl && (
               <a
                 className="button button-green button-small"
@@ -520,18 +496,6 @@ export function SendToWhatsAppModal({
               {copy.waSendRefreshAuth}
             </button>
           </div>
-          <form className="wa-manual-confirm" onSubmit={(e) => void handleConfirmManualCode(e)}>
-            <input
-              type="text"
-              value={manualCode}
-              onChange={(e) => setManualCode(e.target.value.toUpperCase())}
-              placeholder={copy.waSendManualCodePlaceholder}
-              maxLength={12}
-            />
-            <button type="submit" className="button button-outline button-small" disabled={checkingPhone || !manualCode.trim()}>
-              {copy.waSendConfirmCodeBtn}
-            </button>
-          </form>
         </div>
       )}
 

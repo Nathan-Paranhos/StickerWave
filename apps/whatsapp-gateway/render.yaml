@@ -5,7 +5,7 @@ services:
     dockerfilePath: apps/whatsapp-gateway/Dockerfile
     dockerContext: .
     plan: starter
-    healthCheckPath: /health
+    healthCheckPath: /ready
     disk:
       name: whatsapp-gateway-data
       mountPath: /data
@@ -24,6 +24,10 @@ services:
       - key: SOUND_STICKER_PROTOCOL
         value: "envelope-134"
       - key: ENABLE_WA_BOT
+        value: "false"
+      - key: ENABLE_WA_USER_SESSIONS
+        value: "false"
+      - key: ENABLE_EXPERIMENTAL_WA_SOUND_SEND
         value: "false"
       - key: GATEWAY_ADMIN_SECRET
         generateValue: true

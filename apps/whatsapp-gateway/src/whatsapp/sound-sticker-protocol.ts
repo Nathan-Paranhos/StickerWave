@@ -72,11 +72,9 @@ interface PendingAttachment {
   audioBytes: Uint8Array;
   emojis: string[];
   premium: boolean;
-  createdAt: number;
 }
 
 const pendingByCompositeKey = new Map<string, PendingAttachment>();
-const pendingByShaKey = new Map<string, PendingAttachment>();
 
 function toBase64(bytes: Uint8Array | Buffer | null | undefined): string {
   if (!bytes) return '';
@@ -229,11 +227,9 @@ export function ensureStickerAudioProtocolPatch(waProto: typeof proto = proto): 
         return resultWriter;
       }
 
-      if (message.fileSha256) {
-        const { compositeKey, shaKey } = buildAttachmentKeys(message.fileSha256, message.fileEncSha256);
-        const pending =
-          (compositeKey && pendingByCompositeKey.get(compositeKey)) ||
-          (shaKey ? pendingByShaKey.get(shaKey) : undefined);
+      if (message.fileSha256?.byteLength === 32 && message.fileEncSha256?.byteLength === 32) {
+        const { compositeKey } = buildAttachmentKeys(message.fileSha256, message.fileEncSha256);
+        const pending = pendingByCompositeKey.get(compositeKey);
         if (pending && pending.audioBytes.byteLength > 0) {
           if (pending.premium) {
             resultWriter.uint32((STICKER_PREMIUM_FIELD << 3) | 0).bool(false);
@@ -378,21 +374,17 @@ export function attachPendingStickerAudio(
   fileEncSha256?: Uint8Array | null,
   options: { emojis?: string[]; premium?: boolean } = {},
 ): string {
-  if (!fileSha256 || fileSha256.byteLength === 0) {
-    throw new Error('Cannot attach sticker audio without valid sticker fileSha256.');
+  if (fileSha256?.byteLength !== 32 || fileEncSha256?.byteLength !== 32) {
+    throw new Error('Cannot attach sticker audio without both sticker hashes.');
   }
-  const { compositeKey, shaKey } = buildAttachmentKeys(fileSha256, fileEncSha256);
+  const { compositeKey } = buildAttachmentKeys(fileSha256, fileEncSha256);
+  if (pendingByCompositeKey.has(compositeKey)) throw new Error('Sticker upload already has a pending audio attachment.');
   const record: PendingAttachment = {
     audioBytes: audioMessageBytes,
     emojis: options.emojis && options.emojis.length > 0 ? options.emojis : ['🔊'],
     premium: Boolean(options.premium),
-    createdAt: Date.now(),
   };
-  if (fileEncSha256 && fileEncSha256.byteLength > 0) {
-    pendingByCompositeKey.set(compositeKey, record);
-  } else {
-    pendingByShaKey.set(shaKey, record);
-  }
+  pendingByCompositeKey.set(compositeKey, record);
   return compositeKey;
 }
 
@@ -400,17 +392,13 @@ export function detachPendingStickerAudio(
   fileSha256: Uint8Array | null | undefined,
   fileEncSha256?: Uint8Array | null,
 ): void {
-  if (!fileSha256) return;
-  const { compositeKey, shaKey } = buildAttachmentKeys(fileSha256, fileEncSha256);
-  if (fileEncSha256 && fileEncSha256.byteLength > 0) {
-    pendingByCompositeKey.delete(compositeKey);
-  } else {
-    pendingByShaKey.delete(shaKey);
-  }
+  if (fileSha256?.byteLength !== 32 || fileEncSha256?.byteLength !== 32) return;
+  const { compositeKey } = buildAttachmentKeys(fileSha256, fileEncSha256);
+  pendingByCompositeKey.delete(compositeKey);
 }
 
 export function getPendingAttachmentCount(): number {
-  return pendingByCompositeKey.size + pendingByShaKey.size;
+  return pendingByCompositeKey.size;
 }
 
 /**
@@ -678,31 +666,28 @@ export class SoundStickerProtocol {
     const stickerSha = params.sticker.fileSha256;
     if (!stickerSha) throw new Error('Sticker fileSha256 required.');
 
-    attachPendingStickerAudio(stickerSha, audioBytes, params.sticker.fileEncSha256, {
-      emojis: params.emojis ?? ['🔊'],
-      premium: strategy === 'envelope-134',
+    const sticker = Object.assign({}, params.sticker, {
+      __stickerWaveAudioBytes: audioBytes,
+      __stickerWaveEmojis: params.emojis ?? ['🔊'],
+      __stickerWavePremium: strategy === 'envelope-134',
     });
-    try {
       const msgContent =
         strategy === 'envelope-134'
           ? ({
               audioStickerMessage: {
                 message: {
-                  stickerMessage: params.sticker,
+                  stickerMessage: sticker,
                 },
               },
             } as unknown as proto.IMessage)
           : ({
-              stickerMessage: params.sticker,
+              stickerMessage: sticker,
             } as proto.IMessage);
 
       const msg = proto.Message.create(msgContent);
       const encoded = Buffer.from(proto.Message.encode(msg).finish());
       const verification = verifyEncodedSoundStickerMessage(encoded);
       return { encoded, verification };
-    } finally {
-      detachPendingStickerAudio(stickerSha, params.sticker.fileEncSha256);
-    }
   }
 
   /**

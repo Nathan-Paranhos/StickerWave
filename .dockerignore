@@ -1,0 +1,15 @@
+**
+!packages/
+!packages/contracts/
+!packages/contracts/package.json
+!packages/contracts/tsconfig.json
+!packages/contracts/src/
+!packages/contracts/src/**
+!apps/
+!apps/whatsapp-gateway/
+!apps/whatsapp-gateway/Dockerfile
+!apps/whatsapp-gateway/package.json
+!apps/whatsapp-gateway/package-lock.json
+!apps/whatsapp-gateway/tsconfig.json
+!apps/whatsapp-gateway/src/
+!apps/whatsapp-gateway/src/**

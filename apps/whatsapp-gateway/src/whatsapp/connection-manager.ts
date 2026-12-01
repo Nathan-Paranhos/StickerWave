@@ -11,6 +11,7 @@ import {
   type proto,
   type WAMessage,
   type WAMessageUpdate,
+  generateMessageIDV2,
 } from '@whiskeysockets/baileys';
 import { proto as waProto } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
@@ -45,6 +46,11 @@ export type WASocketFactory = (params: {
   auth: AuthenticationState;
   version: [number, number, number];
 }) => MinimalWASocket;
+
+interface PersonalConnectionOptions {
+  claimAccount: (jid: string) => boolean;
+  releaseAccount: () => void;
+}
 
 export interface IncomingTextMessageEvent {
   senderJid: string;
@@ -88,6 +94,7 @@ export class WhatsAppConnectionManager {
   private qrCodeDataUrl: string | null = null;
   private qrExpiresAt: string | null = null;
   private qrGeneration = 0;
+  private qrRevision = 0;
   private connectedPhoneDigits: string | null = null;
   private connectedPushName: string | null = null;
   private connectedAt: string | null = null;
@@ -107,7 +114,13 @@ export class WhatsAppConnectionManager {
     private readonly logger: GatewayLogger,
     private readonly socketFactory?: WASocketFactory,
     private readonly fetchVersionFn: typeof fetchLatestBaileysVersion = fetchLatestBaileysVersion,
+    private readonly personal?: PersonalConnectionOptions,
   ) {}
+
+  async restoreSession(): Promise<WhatsAppConnectionSnapshot> {
+    this.sessionPersisted = await this.sessionStore.hasPersistedSession();
+    return this.sessionPersisted ? this.connect() : this.getSnapshot();
+  }
 
   async init(): Promise<void> {
     this.sessionPersisted = await this.sessionStore.hasPersistedSession();
@@ -223,6 +236,8 @@ export class WhatsAppConnectionManager {
       );
 
       const { state, saveCreds } = await this.sessionStore.createAuthState();
+      if (this.manualDisconnect || this.shuttingDown) return this.getSnapshot();
+      this.sessionPersisted = Boolean(state.creds.me?.id);
       let version: [number, number, number] = [2, 3000, 1025190524];
       if (!this.socketFactory) {
         try {
@@ -235,6 +250,9 @@ export class WhatsAppConnectionManager {
         }
       }
 
+      if (this.manualDisconnect || this.shuttingDown) return this.getSnapshot();
+      const socketLogger = this.socketFactory ? undefined : (await import('pino')).default({ level: 'silent' });
+      if (this.manualDisconnect || this.shuttingDown) return this.getSnapshot();
       const sock = this.socketFactory
         ? this.socketFactory({ auth: state, version })
         : (makeWASocket({
@@ -243,8 +261,14 @@ export class WhatsAppConnectionManager {
             browser: Browsers.ubuntu('StickerWave Gateway'),
             markOnlineOnConnect: false,
             syncFullHistory: false,
+            ...(this.personal ? {
+              shouldSyncHistoryMessage: () => false,
+              qrTimeout: 45_000,
+              connectTimeoutMs: 15_000,
+              defaultQueryTimeoutMs: 15_000,
+            } : {}),
             generateHighQualityLinkPreview: false,
-            logger: (await import('pino')).default({ level: 'silent' }),
+            logger: socketLogger,
           }) as unknown as MinimalWASocket);
 
       this.sock = sock;
@@ -263,12 +287,14 @@ export class WhatsAppConnectionManager {
     saveCreds: () => Promise<void>,
   ): void {
     sock.ev.on('creds.update', async (update) => {
+      if (this.sock !== sock) return;
       try {
         if (update && typeof update === 'object') {
           Object.assign(state.creds, update);
         }
         await saveCreds();
-        this.sessionPersisted = await this.sessionStore.hasPersistedSession();
+        const persisted = await this.sessionStore.hasPersistedSession();
+        if (this.sock === sock) this.sessionPersisted = persisted;
       } catch (err) {
         this.logger.error('Failed saving encrypted WhatsApp creds.', {
           error: err instanceof Error ? err.message : String(err),
@@ -277,15 +303,20 @@ export class WhatsAppConnectionManager {
     });
 
     sock.ev.on('connection.update', (update: Partial<ConnectionState>) => {
-      void this.handleConnectionUpdate(sock, update, state, saveCreds);
+      void this.handleConnectionUpdate(sock, update, state, saveCreds).catch(() => {
+        if (this.sock === sock) {
+          this.setState('ERROR', { qrCodeDataUrl: null, qrExpiresAt: null, lastErrorCode: 'WA_CONNECTION_ERROR' });
+        }
+        this.logger.warn('WhatsApp connection event could not be handled.');
+      });
     });
 
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const msg of messages) {
-        void this.handleIncomingMessage(sock, msg);
-      }
-    });
+    if (!this.personal) {
+      sock.ev.on('messages.upsert', ({ messages, type }) => {
+        if (type !== 'notify') return;
+        for (const msg of messages) void this.handleIncomingMessage(sock, msg);
+      });
+    }
 
     sock.ev.on('messages.update', (updates: WAMessageUpdate[]) => {
       for (const u of updates) {
@@ -314,13 +345,15 @@ export class WhatsAppConnectionManager {
 
     if (update.qr) {
       try {
+        const revision = ++this.qrRevision;
         const dataUrl = await QRCode.toDataURL(update.qr, { width: 320, margin: 2 });
+        if (this.sock !== sock || revision !== this.qrRevision || this.status === 'CONNECTED') return;
         this.qrGeneration += 1;
         const expiresAt = new Date(Date.now() + 45_000).toISOString();
         this.setState(
           'WAITING_QR',
           { qrCodeDataUrl: dataUrl, qrExpiresAt: expiresAt, lastError: null, lastErrorCode: null },
-          'Aguardando leitura do QR Code pelo administrador',
+          'Aguardando leitura do QR Code',
         );
         this.emit({
           type: 'qr',
@@ -336,12 +369,20 @@ export class WhatsAppConnectionManager {
 
     if (update.connection === 'open') {
       const meId = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+      if (this.personal && (!meId || !this.personal.claimAccount(meId))) {
+        await this.teardownSocket(true);
+        await this.sessionStore.clearSession();
+        this.sessionPersisted = false;
+        this.setState('ERROR', { qrCodeDataUrl: null, qrExpiresAt: null, lastErrorCode: 'WA_ACCOUNT_UNAVAILABLE' });
+        return;
+      }
       this.connectedPhoneDigits = meId ? normalizeJidDigits(meId) : this.config.waBotPhoneHint || null;
       this.connectedPushName = sock.user?.name || this.config.botDisplayName;
       if (state && !state.creds.me && sock.user?.id) {
         state.creds.me = { id: sock.user.id, name: sock.user.name };
         await saveCreds?.().catch(() => undefined);
       }
+      if (this.sock !== sock) return;
       this.sessionPersisted = true;
       this.reconnectAttempts = 0;
       this.setState(
@@ -353,18 +394,17 @@ export class WhatsAppConnectionManager {
           lastErrorCode: null,
           connectedAt: new Date().toISOString(),
         },
-        'WhatsApp central conectado',
+        'WhatsApp conectado',
       );
-      this.logger.info('Central WhatsApp connection open.', {
-        connectedPhoneMasked: this.connectedPhoneDigits ? maskPhone(`+${this.connectedPhoneDigits}`) : null,
-      });
+      this.logger.info('WhatsApp connection open.');
       return;
     }
 
     if (update.connection === 'close') {
+      this.qrRevision += 1;
       const boomErr = update.lastDisconnect?.error as { output?: { statusCode?: number }; message?: string } | undefined;
       const statusCode = boomErr?.output?.statusCode;
-      const message = boomErr?.message || 'Socket closed';
+      const message = this.personal ? 'Conexão encerrada.' : boomErr?.message || 'Socket closed';
 
       this.qrCodeDataUrl = null;
       this.qrExpiresAt = null;
@@ -375,7 +415,9 @@ export class WhatsAppConnectionManager {
       }
 
       if (statusCode === DisconnectReason.loggedOut) {
+        await this.teardownSocket(false);
         await this.sessionStore.clearSession();
+        this.personal?.releaseAccount();
         this.sessionPersisted = false;
         this.connectedPhoneDigits = null;
         this.connectedPushName = null;
@@ -415,8 +457,11 @@ export class WhatsAppConnectionManager {
       );
       this.clearReconnectTimer();
       this.reconnectTimer = setTimeout(() => {
-        void this.connect(false);
+        void this.connect(false).catch(() => {
+          this.setState('ERROR', { lastErrorCode: 'WA_RECONNECT_FAILED' });
+        });
       }, delayMs);
+      this.reconnectTimer.unref();
     }
   }
 
@@ -489,6 +534,7 @@ export class WhatsAppConnectionManager {
   async disconnect(clearSession = false): Promise<WhatsAppConnectionSnapshot> {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
+    await this.connectInFlight?.catch(() => undefined);
     await this.teardownSocket(clearSession);
     if (clearSession) {
       await this.sessionStore.clearSession();
@@ -507,16 +553,21 @@ export class WhatsAppConnectionManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.clearReconnectTimer();
+    await this.connectInFlight?.catch(() => undefined);
     await this.teardownSocket(false);
   }
 
-  async resolveRecipientChatJid(e164: string): Promise<string> {
+  private connectedSocket(): MinimalWASocket {
     if (!this.sock || this.status !== 'CONNECTED') {
       throw new Error('WhatsApp bot is not connected.');
     }
+    return this.sock;
+  }
+
+  async resolveRecipientChatJid(e164: string, socket = this.connectedSocket()): Promise<string> {
     const fallbackJid = e164ToWhatsAppJid(e164);
     try {
-      const checked = await this.sock.onWhatsApp(e164.replace(/\D/g, ''));
+      const checked = await socket.onWhatsApp(e164.replace(/\D/g, ''));
       if (Array.isArray(checked) && checked.length > 0) {
         const entry = checked[0]!;
         if (!entry.exists) {
@@ -528,6 +579,7 @@ export class WhatsAppConnectionManager {
       if (err instanceof Error && err.message.includes('not registered')) {
         throw err;
       }
+      if (this.personal) throw err;
       this.logger.debug('onWhatsApp check skipped/fallback to standard JID.', {
         recipient: maskPhone(e164),
       });
@@ -535,32 +587,46 @@ export class WhatsAppConnectionManager {
     return fallbackJid;
   }
 
+  async sendVisualStickerToRecipient(
+    e164: string,
+    prepare: (upload: MinimalWASocket['waUploadToServer']) => Promise<proto.IMessage>,
+  ): Promise<void> {
+    const socket = this.connectedSocket();
+    const jid = await this.resolveRecipientChatJid(e164, socket);
+    const media = await prepare(socket.waUploadToServer);
+    if (socket !== this.connectedSocket()) throw new Error('WhatsApp connection changed.');
+    await socket.relayMessage(jid, media, { messageId: generateMessageIDV2(socket.user?.id) });
+  }
+
   async sendSoundStickerToRecipient(params: {
     e164: string;
     payload: SoundStickerPayloadInput;
   }): Promise<{ messageId: string; chatJid: string; embeddedAudioBytes: number }> {
-    if (!this.sock || this.status !== 'CONNECTED') {
-      throw new Error('WhatsApp bot is not connected.');
-    }
-    const chatJid = await this.resolveRecipientChatJid(params.e164);
+    const socket = this.connectedSocket();
+    const chatJid = await this.resolveRecipientChatJid(params.e164, socket);
     const ownJid =
-      chatJid.endsWith('@lid') && this.sock.user?.lid
-        ? this.sock.user.lid
-        : this.sock.user?.id || `${this.connectedPhoneDigits || '0'}@s.whatsapp.net`;
+      chatJid.endsWith('@lid') && socket.user?.lid
+        ? socket.user.lid
+        : socket.user?.id || `${this.connectedPhoneDigits || '0'}@s.whatsapp.net`;
 
     const result = await this.protocol.sendSoundSticker({
       chatJid,
       ownJid,
       payload: params.payload,
-      upload: this.sock.waUploadToServer,
-      relayMessage: (jid, message, options) => this.sock!.relayMessage(jid, message, options),
+      upload: socket.waUploadToServer,
+      relayMessage: (jid, message, options) => {
+        if (socket !== this.connectedSocket()) throw new Error('WhatsApp connection changed.');
+        return socket.relayMessage(jid, message, options);
+      },
     });
 
-    this.logger.info('Sound sticker relayed via WhatsApp bot.', {
-      recipientMasked: maskPhone(params.e164),
-      waMessageId: result.messageId,
-      embeddedAudioBytes: result.verification.embeddedAudioBytes,
-    });
+    if (!this.personal) {
+      this.logger.info('Sound sticker relayed via WhatsApp bot.', {
+        recipientMasked: maskPhone(params.e164),
+        waMessageId: result.messageId,
+        embeddedAudioBytes: result.verification.embeddedAudioBytes,
+      });
+    }
 
     return {
       messageId: result.messageId,

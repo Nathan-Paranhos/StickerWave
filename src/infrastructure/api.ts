@@ -99,7 +99,7 @@ export async function fetchCurrentUser(): Promise<AuthUser | null> {
     setAuthMode('local');
     return vaultUser;
   }
-  return navigator.onLine === false ? readCachedUser() : null;
+  return res.networkError || navigator.onLine === false ? readCachedUser() : null;
 }
 
 export async function registerAccount(input: { name: string; email: string; password: string; confirmPassword?: string }): Promise<AuthUser> {

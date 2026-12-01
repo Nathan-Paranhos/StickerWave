@@ -11,6 +11,7 @@ import { fetchCurrentUser, loginAccount, logoutAccount, registerAccount, type Au
 import { setStorageUser } from '../infrastructure/storage';
 
 const Studio = lazy(() => import('../features/studio'));
+const PersonalWhatsAppPage = lazy(() => import('../features/personal-whatsapp-page'));
 const WhatsAppAdminPage = lazy(() => import('../features/whatsapp-admin').then(m => ({ default: m.WhatsAppAdminPage })));
 function readLocale(): Locale {
   try { return localStorage.getItem('stickerwave:language') === 'en' ? 'en' : 'pt'; }
@@ -58,7 +59,8 @@ function App() {
   const path = url.split('?')[0].replace(/\/$/, '') || '/';
   const studioRequested = path === '/studio' || path.startsWith('/studio/');
   const studio = studioRequested && Boolean(user);
-  const protectedRoute = studioRequested || path === '/projects' || path === '/favorites';
+  const protectedRoute = studioRequested || path === '/projects' || path === '/favorites'
+    || path === '/whatsapp' || path === '/whatsapp/admin';
   useEffect(() => {
     const update = () => setUrl(location.pathname + location.search);
     window.addEventListener('popstate', update);
@@ -111,14 +113,16 @@ function App() {
     {!studio && <Header />}
     <main id="main" tabIndex={-1} className={studio ? 'studio-main' : ''}>
       {protectedRoute && !authReady ? <p className="wrap page" role="status">{copy.checkingAccount}</p>
-        : (protectedRoute && !user) || (path === '/auth' && !user) ? <AuthScreen nextPath={authNext} />
+        : (protectedRoute && !user) || (path === '/auth' && !user) ? <AuthScreen nextPath={authNext}
+            initialMode={path === '/whatsapp' || path === '/whatsapp/admin' ? 'login' : 'register'} />
         : path === '/auth' && user ? <section className="wrap page auth-page"><div className="auth-card">
             <p className="eyebrow">{copy.account}</p><h1>{user.name}</h1><p className="page-intro">{user.email}</p>
             <div className="button-row"><button className="button button-green" onClick={() => navigate('/studio')}>{copy.studio}</button>
               <button className="button button-outline" onClick={() => void logout()}>{copy.signOut}</button></div>
           </div></section>
         : studio ? <Suspense fallback={<p className="wrap page" role="status">{copy.starting}</p>}><Studio key={url} id={path.split('/')[2]} query={url.split('?')[1] ?? ''} /></Suspense>
-        : path === '/whatsapp' ? <Suspense fallback={<p className="wrap page" role="status">{copy.starting}</p>}><WhatsAppAdminPage /></Suspense>
+        : path === '/whatsapp' ? <Suspense fallback={<p className="wrap page" role="status">{copy.starting}</p>}><PersonalWhatsAppPage key={user?.id} /></Suspense>
+        : path === '/whatsapp/admin' ? <Suspense fallback={<p className="wrap page" role="status">{copy.starting}</p>}><WhatsAppAdminPage /></Suspense>
         : path === '/' ? <Landing />
         : path === '/sounds' ? <SoundLibrary key="sounds" />
         : path === '/favorites' ? <SoundLibrary key="favorites" favoritesOnly />

@@ -1,5 +1,15 @@
 # Arquitetura do StickerWave Core & WhatsApp Gateway
 
+> **Nota de atualidade (30/11/2026):** este texto preserva decisões e rotas do
+> gateway Cloud/central bot legado. O fluxo web pretendido passou a ser uma
+> sessão individual por usuário autenticado: `server/personal-whatsapp.mjs`
+> encaminha `/api/user/whatsapp/*` ao gateway, que cria um provider por owner.
+> A API e o provider existem, mas a integração hospedada ainda não foi
+> comprovada com contas reais. `ENABLE_WA_BOT` continua separado e desligado
+> por padrão. Para o status vigente, consulte
+> [CURRENT_STATE](../engineering/CURRENT_STATE.md) e
+> [PRODUCTION_READINESS](../engineering/PRODUCTION_READINESS.md).
+
 ## Visão geral
 
 O StickerWave mantém o frontend web React/PWA em `src/` compatível com hospedagem estática no Netlify, enquanto o motor multimídia nativo (FFmpeg/FFprobe), metadados WebP EXIF `0x5741`, validação, ponte de importação e gateway Baileys rodam de forma desacoplada em **`apps/whatsapp-gateway`** (Node.js 24 + TypeScript).

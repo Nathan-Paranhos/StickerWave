@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   GatewayMetricsSnapshot,
+  PersonalSendStatus,
   StickerJobStatus,
   StickerSendJobSummary,
 } from '@stickerwave/contracts';
@@ -31,6 +32,7 @@ export interface StoredJobRow {
   completed_at: string | null;
   processing_ms: number | null;
 }
+
 
 export interface AuthorizationRecord {
   e164_hash: string;
@@ -142,12 +144,78 @@ export class GatewayDatabase {
         details_json TEXT,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS personal_whatsapp_accounts (
+        owner TEXT PRIMARY KEY,
+        account TEXT UNIQUE NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS personal_whatsapp_sends (
+        owner TEXT NOT NULL,
+        request_key TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('PROCESSING', 'SENDING', 'RELAYED', 'FAILED', 'UNKNOWN')),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (owner, request_key)
+      );
+      CREATE INDEX IF NOT EXISTS personal_whatsapp_sends_age ON personal_whatsapp_sends(created_at);
+      CREATE INDEX IF NOT EXISTS personal_whatsapp_sends_owner_age ON personal_whatsapp_sends(owner, created_at);
     `);
   }
 
   ping(): boolean {
     const row = this.db.prepare('SELECT 1 AS ok').get() as { ok: number } | undefined;
     return row?.ok === 1;
+  }
+
+  claimPersonalAccount(owner: string, account: string): boolean {
+    this.db.prepare('INSERT OR IGNORE INTO personal_whatsapp_accounts VALUES (?, ?)').run(owner, account);
+    const row = this.db.prepare('SELECT account FROM personal_whatsapp_accounts WHERE owner = ?').get(owner);
+    return row?.account === account;
+  }
+
+  hasPersonalAccount(owner: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM personal_whatsapp_accounts WHERE owner = ?').get(owner));
+  }
+
+  releasePersonalAccount(owner: string): void {
+    this.db.prepare('DELETE FROM personal_whatsapp_accounts WHERE owner = ?').run(owner);
+  }
+
+  getPersonalSend(owner: string, key: string): { fingerprint: string; status: PersonalSendStatus } | undefined {
+    return this.db.prepare('SELECT fingerprint, status FROM personal_whatsapp_sends WHERE owner = ? AND request_key = ?')
+      .get(owner, key) as { fingerprint: string; status: PersonalSendStatus } | undefined;
+  }
+
+  admitPersonalSend(owner: string, key: string, fingerprint: string, recipient: string): boolean {
+    const now = Date.now();
+    const { total } = this.db.prepare(
+      'SELECT count(*) AS total FROM personal_whatsapp_sends WHERE owner = ? AND created_at >= ?',
+    ).get(owner, now - 3_600_000) as { total: number };
+    const { targeted } = this.db.prepare(
+      'SELECT count(*) AS targeted FROM personal_whatsapp_sends WHERE owner = ? AND recipient = ? AND created_at >= ?',
+    ).get(owner, recipient, now - 3_600_000) as { targeted: number };
+    if (total >= 20 || targeted >= 5) return false;
+    this.db.prepare('INSERT INTO personal_whatsapp_sends VALUES (?, ?, ?, ?, ?, ?)')
+      .run(owner, key, fingerprint, recipient, 'PROCESSING', now);
+    return true;
+  }
+
+  setPersonalSendStatus(owner: string, key: string, status: PersonalSendStatus): void {
+    this.db.prepare('UPDATE personal_whatsapp_sends SET status = ? WHERE owner = ? AND request_key = ?')
+      .run(status, owner, key);
+  }
+
+  recoverPersonalSends(): void {
+    this.db.exec(`
+      UPDATE personal_whatsapp_sends SET status = 'FAILED' WHERE status = 'PROCESSING';
+      UPDATE personal_whatsapp_sends SET status = 'UNKNOWN' WHERE status = 'SENDING';
+    `);
+  }
+
+  purgePersonalSends(): void {
+    this.db.prepare("DELETE FROM personal_whatsapp_sends WHERE created_at < ? AND status NOT IN ('PROCESSING', 'SENDING')")
+      .run(Date.now() - 7 * 86_400_000);
   }
 
   /**

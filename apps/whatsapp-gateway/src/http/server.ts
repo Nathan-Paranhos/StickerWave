@@ -1,4 +1,6 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
+import path from 'node:path';
 import {
   CLOUD_MEDIA_FORMATS,
   GATEWAY_ERROR_CODES,
@@ -16,11 +18,15 @@ import { z } from 'zod';
 import { loadConfig, type GatewayConfig } from '../config.js';
 import { createLogger, type GatewayLogger } from '../logger.js';
 import { CompositionPipeline } from '../media/composition-pipeline.js';
+import { PersonalWhatsAppService } from '../services/personal-whatsapp.js';
 import { FFmpegAdapter } from '../media/ffmpeg-adapter.js';
 import { AuthorizationService } from '../services/authorization-service.js';
 import { JobDomainError, StickerJobService } from '../services/sticker-job-service.js';
 import { GatewayDatabase } from '../storage/database.js';
 import { EncryptedSessionStore } from '../whatsapp/session-store.js';
+import { BaileysProvider } from '../whatsapp/baileys-provider.js';
+import type { WhatsAppProvider } from '../whatsapp/provider.js';
+import { validateRecipientPhone } from '../utils/phone.js';
 import { SoundStickerProtocol } from '../whatsapp/sound-sticker-protocol.js';
 import { StickerImportBridge } from '../whatsapp/sticker-import-bridge.js';
 import { WhatsAppConnectionManager, type WASocketFactory } from '../whatsapp/connection-manager.js';
@@ -36,15 +42,18 @@ import {
 } from './security.js';
 
 const GATEWAY_VERSION = '1.0.0';
+const PERSONAL_ROUTE = '/internal/user-whatsapp/';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function hasServiceSecret(auth: string | undefined, secret: string): boolean {
+  const actual = Buffer.from(auth ?? '');
+  const expected = Buffer.from(`Bearer ${secret}`);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 
 const phoneSchema = z.object({
   phone: z.string().min(4).max(32),
   defaultCountry: z.enum(['BR', 'US']).optional(),
-});
-
-const confirmChallengeSchema = z.object({
-  phone: z.string().min(4).max(32),
-  code: z.string().trim().min(4).max(12),
 });
 
 const shapeOptionsSchema = z
@@ -151,10 +160,25 @@ export function createGatewayRuntime(
     socketFactory?: WASocketFactory;
     ffmpegAdapter?: FFmpegAdapter;
     skipStartupReconnect?: boolean;
+    personalProviderFactory?: (directory: string, secret: string, claim: (jid: string) => boolean, release: () => void) => WhatsAppProvider;
   } = {},
 ): GatewayRuntime {
   const baseConfig = loadConfig();
   const config: GatewayConfig = Object.freeze({ ...baseConfig, ...(customConfig ?? {}) });
+  if (config.enableWaUserSessions) {
+    if (config.enableWaBot) throw new Error('Individual WhatsApp sessions and the central bot require separate deployments.');
+    if (!config.userGatewaySecret || config.userGatewaySecret.length < 32 || config.userGatewaySecret === config.adminSecret
+      || config.userGatewaySecret === config.sessionSecret
+      || config.sessionSecret.length < 32 || config.sessionSecret.startsWith('dev-')) {
+      throw new Error('Individual WhatsApp sessions require independent, strong gateway and encryption secrets.');
+    }
+    const personalRoot = path.resolve(config.dataDir, 'personal-sessions');
+    const legacyDir = path.resolve(config.sessionDir);
+    if (legacyDir === personalRoot || legacyDir.startsWith(personalRoot + path.sep)
+      || personalRoot.startsWith(legacyDir + path.sep)) {
+      throw new Error('Individual and central credentials require separate storage.');
+    }
+  }
   const startedAt = Date.now();
   const logger = createLogger(config.logLevel);
   const db = new GatewayDatabase(config.dbPath);
@@ -169,6 +193,16 @@ export function createGatewayRuntime(
   const wa = new WhatsAppConnectionManager(config, sessionStore, protocol, logger, deps.socketFactory);
   const authService = new AuthorizationService(db, config, logger, () => wa.getBotPhoneDigits());
   const pipeline = new CompositionPipeline(ffmpeg, config);
+  const personalSoundEnabled = Boolean(config.enableSoundStickers && config.enableExperimentalWaSoundSend && protocol.capability.mode !== 'unsupported');
+  const personal = config.enableWaUserSessions
+    ? new PersonalWhatsAppService(config, db, pipeline, deps.personalProviderFactory ?? ((directory, secret, claim, release) => {
+        const manager = new WhatsAppConnectionManager(
+          config, new EncryptedSessionStore(directory, secret), protocol, logger, deps.socketFactory, undefined,
+          { claimAccount: claim, releaseAccount: release },
+        );
+        return new BaileysProvider(manager, personalSoundEnabled);
+      }), personalSoundEnabled)
+    : null;
   const importBridge = new StickerImportBridge();
   const jobService = new StickerJobService(config, db, pipeline, wa, authService, logger);
 
@@ -179,6 +213,7 @@ export function createGatewayRuntime(
   });
 
   const ipLimiter = new SlidingWindowRateLimiter(config.rateLimitWindowMs, config.rateLimitMaxRequests);
+  const personalLimiter = new SlidingWindowRateLimiter(60_000, 60);
   const sseStreams = new Set<ServerResponse>();
   const sseIntervals = new Set<ReturnType<typeof setInterval>>();
 
@@ -187,6 +222,100 @@ export function createGatewayRuntime(
     const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = normalizeApiPath(reqUrl.pathname);
     const method = (req.method || 'GET').toUpperCase();
+
+    if (pathname.startsWith(PERSONAL_ROUTE)) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!personal) {
+        sendError(res, 503, 'GW-5030', 'Sessões individuais indisponíveis.');
+        return;
+      }
+      const user = req.headers['x-stickerwave-user'];
+      if (cors.origin || !hasServiceSecret(req.headers.authorization, config.userGatewaySecret!)
+        || typeof user !== 'string' || !UUID.test(user)) {
+        sendError(res, 401, GATEWAY_ERROR_CODES.UNAUTHORIZED_GATEWAY, 'Autenticação de serviço necessária.');
+        return;
+      }
+      const userId = user.toLowerCase();
+      const rate = personalLimiter.consume(userId);
+      if (!rate.allowed) {
+        res.setHeader('Retry-After', String(rate.retryAfterSec));
+        sendError(res, 429, GATEWAY_ERROR_CODES.RATE_LIMITED, 'Muitas requisições. Aguarde alguns instantes.');
+        return;
+      }
+      const action = pathname.slice(PERSONAL_ROUTE.length);
+      try {
+        if (method === 'GET' && action === 'status') {
+          sendJson(res, 200, personal.status(userId));
+          return;
+        }
+        if (method === 'POST' && action === 'connect') {
+          sendJson(res, 200, await personal.connect(userId));
+          return;
+        }
+        if (method === 'POST' && action === 'unlink') {
+          sendJson(res, 200, await personal.unlink(userId));
+          return;
+        }
+        const [receipts, key, extra] = action.split('/');
+        if (method === 'GET' && receipts === 'receipts' && key && UUID.test(key) && extra === undefined) {
+          const result = personal.receipt(userId, key.toLowerCase());
+          if (!result) sendError(res, 404, 'GW-4040', 'Envio não encontrado.');
+          else sendJson(res, 200, result);
+          return;
+        }
+        if (method === 'POST' && action === 'send') {
+          const key = req.headers['idempotency-key'];
+          if (typeof key !== 'string' || !UUID.test(key)) {
+            sendError(res, 400, 'GW-4003', 'Idempotency-Key deve conter um UUID.');
+            return;
+          }
+          const release = personal.reserveUpload();
+          const controller = new AbortController();
+          const abort = () => { if (!res.writableEnded) controller.abort(); };
+          res.on('close', abort);
+          try {
+            const { fields, files, shapeOptions, audioOptions } = await parseStickerMultipartRequest(req, config);
+            const visual = files.visual;
+            const audio = files.audio;
+            const recipient = validateRecipientPhone(fields.recipient || '');
+            const kind = fields.kind;
+            if (!visual || !recipient.valid || !recipient.e164 || fields.recipient !== recipient.e164
+              || (kind !== 'sticker' && kind !== 'sound') || (kind === 'sticker' && audio)) {
+              sendError(res, 400, 'GW-4003', 'Envie mídia, tipo de figurinha e destinatário no formato E.164.');
+              return;
+            }
+            if (visual.data.length > config.maxVisualUploadBytes || (audio && audio.data.length > config.maxAudioUploadBytes)) {
+              sendError(res, 413, 'GW-4003', 'Mídia acima do limite de envio.');
+              return;
+            }
+            const result = await personal.send(userId, {
+              recipient: recipient.e164, kind, key: key.toLowerCase(), visualBytes: visual.data,
+              audioBytes: audio?.data, shapeOptions, audioOptions, signal: controller.signal,
+            });
+            sendJson(res, 200, result);
+          } finally {
+            res.off('close', abort);
+            release();
+          }
+          return;
+        }
+        sendError(res, 404, 'GW-4040', 'Endpoint não encontrado.');
+      } catch (err) {
+        if (res.destroyed) return;
+        if (err instanceof JobDomainError) {
+          sendError(res, err.statusCode, err.code, err.message, err.retryable);
+        } else if (err instanceof SyntaxError || err instanceof z.ZodError) {
+          sendError(res, 400, 'GW-4003', 'Composição inválida.');
+        } else {
+          const status = (err as { statusCode?: number })?.statusCode;
+          if (err instanceof Error && err.message.startsWith('PAYLOAD_TOO_LARGE:')) {
+            sendError(res, 413, 'GW-4003', 'Mídia acima do limite de envio.');
+          } else if (status === 413 || status === 400) sendError(res, status, 'GW-4003', 'Upload inválido ou acima do limite.');
+          else sendError(res, 502, 'GW-5030', 'Não foi possível concluir a operação com o WhatsApp.');
+        }
+      }
+      return;
+    }
 
     if (cors.origin && !cors.originAllowed) {
       sendError(res, 403, GATEWAY_ERROR_CODES.FORBIDDEN_ORIGIN, 'Origem não permitida pela política CORS do gateway.');
@@ -490,26 +619,20 @@ export function createGatewayRuntime(
     }
 
     if (method === 'POST' && pathname === '/api/v1/recipients/authorization-confirm') {
-      try {
-        const parsed = confirmChallengeSchema.parse(await readJsonBody(req));
-        const validation = authService.validatePhone(parsed.phone);
-        if (!validation.valid || !validation.e164) {
-          sendError(res, 400, GATEWAY_ERROR_CODES.INVALID_PHONE, validation.reason || 'Número inválido.');
-          return;
-        }
-        const resConfirm = authService.confirmByPhoneAndCode(validation.e164, parsed.code);
-        if (!resConfirm.confirmed) {
-          sendError(res, 400, GATEWAY_ERROR_CODES.RECIPIENT_NOT_AUTHORIZED, 'Código de verificação inválido ou expirado.');
-          return;
-        }
-        sendJson(res, 200, resConfirm.status);
-      } catch {
-        sendError(res, 400, GATEWAY_ERROR_CODES.INVALID_PHONE, 'Payload de confirmação inválido.');
-      }
+      sendError(
+        res,
+        403,
+        GATEWAY_ERROR_CODES.RECIPIENT_NOT_AUTHORIZED,
+        'A confirmação deve ser enviada pela própria conta WhatsApp do destinatário.',
+      );
       return;
     }
 
     if (method === 'DELETE' && pathname === '/api/v1/recipients/authorization') {
+      if (verifyAdminAuth(req, config)) {
+        sendError(res, 401, GATEWAY_ERROR_CODES.UNAUTHORIZED_ADMIN, 'Autenticação administrativa obrigatória.');
+        return;
+      }
       const phone = reqUrl.searchParams.get('phone') || '';
       const validation = authService.validatePhone(phone);
       if (!validation.valid || !validation.e164) {
@@ -801,6 +924,7 @@ export function createGatewayRuntime(
     jobService,
     server,
     async start() {
+      personal?.start();
       if (config.enableWaBot && !deps.skipStartupReconnect) {
         await wa.init();
       }
@@ -818,6 +942,8 @@ export function createGatewayRuntime(
       return { host: config.host, port: actualPort };
     },
     async stop() {
+      await personal?.stop();
+      await jobService.stop();
       await wa.shutdown();
       for (const timer of sseIntervals) clearInterval(timer);
       sseIntervals.clear();

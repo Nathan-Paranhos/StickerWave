@@ -33,7 +33,6 @@ import {
   fetchWhatsAppAdminStatus,
   GatewayClientError,
   getLocalGatewayUrlOverride,
-  publishPublicGatewayUrl,
   reconnectWhatsAppBot,
   resolveGatewayBaseUrl,
   setLocalGatewayUrlOverride,
@@ -74,7 +73,6 @@ const STATUS_BADGE_MAP: Record<WhatsAppConnectionStatus, { pt: string; en: strin
 export function WhatsAppAdminPage() {
   const { copy, locale } = useApp();
   const [gatewayUrlInput, setGatewayUrlInput] = useState(() => getLocalGatewayUrlOverride() || '/gateway');
-  const [publishUrlToSite, setPublishUrlToSite] = useState(false);
   const [publicUrlSaved, setPublicUrlSaved] = useState(false);
   const [publicCheckBusy, setPublicCheckBusy] = useState(false);
   const [publicError, setPublicError] = useState<string | null>(null);
@@ -238,9 +236,6 @@ export function WhatsAppAdminPage() {
     try {
       setLocalGatewayUrlOverride(urlTrimmed === '/gateway' ? null : urlTrimmed);
       await verifyGatewayAdminSecret(secret);
-      if (publishUrlToSite && urlTrimmed !== '/gateway') {
-        await publishPublicGatewayUrl(urlTrimmed, secret);
-      }
       saveStoredAdminSecret(secret);
       setAdminSecret(secret);
       await loadDashboard(secret);
@@ -371,16 +366,6 @@ export function WhatsAppAdminPage() {
             </div>
             <p className="page-intro">{copy.waAdminAuthSubtitle}</p>
             <form className="auth-form" onSubmit={(e) => void handleAdminSignIn(e)}>
-              {gatewayUrlInput.trim().startsWith('http') && (
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={publishUrlToSite}
-                    onChange={(e) => setPublishUrlToSite(e.target.checked)}
-                  />
-                  <span>{copy.waAdminPublishSiteUrl}</span>
-                </label>
-              )}
               <label className="auth-field">
                 <span>{copy.waAdminSecretLabel}</span>
                 <div className="password-wrap">

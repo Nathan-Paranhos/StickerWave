@@ -195,8 +195,34 @@ test('Gateway end-to-end flow: QR connect, encrypted session, WA opt-in, sound s
     body: JSON.stringify({ phone: '+5511988887777' }),
   });
   assert.equal(chalRes.status, 200);
-  const chal = (await chalRes.json()) as { code: string; waMeUrl: string; prefilledMessage: string };
+  const chal = (await chalRes.json()) as { waMeUrl: string; prefilledMessage: string };
+  assert.equal('code' in chal, false);
+  assert.equal('e164' in chal, false);
   assert.ok(chal.waMeUrl.includes('5511900001111'));
+  sock.emitter.emit('messages.upsert', {
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: '5511988880000@s.whatsapp.net', fromMe: false, id: 'in-wrong-sender' },
+      message: { conversation: chal.prefilledMessage },
+    }],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(sock.sentTexts.length, 0);
+  const insecureConfirm = await fetch(`${baseUrl}/api/v1/recipients/authorization-confirm`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone: '+5511988887777', code: 'ABC234' }),
+  });
+  assert.equal(insecureConfirm.status, 403);
+  assert.equal(runtime.authService.handleIncomingWhatsAppAuthorization({
+    senderJid: '12345@lid',
+    text: chal.prefilledMessage,
+  }).confirmed, false);
+  const insecureRevoke = await fetch(
+    `${baseUrl}/api/v1/recipients/authorization?phone=${encodeURIComponent('+5511988887777')}`,
+    { method: 'DELETE' },
+  );
+  assert.equal(insecureRevoke.status, 401);
 
   sock.emitter.emit('messages.upsert', {
     type: 'notify',
@@ -213,7 +239,10 @@ test('Gateway end-to-end flow: QR connect, encrypted session, WA opt-in, sound s
   const authCheck = await fetch(
     `${baseUrl}/api/v1/recipients/authorization-status?phone=${encodeURIComponent('+5511988887777')}`,
   );
-  assert.equal((await authCheck.json() as { authorized: boolean }).authorized, true);
+  const authStatus = await authCheck.json() as Record<string, unknown> & { authorized: boolean };
+  assert.equal(authStatus.authorized, true);
+  assert.equal('pendingChallengeCode' in authStatus, false);
+  assert.equal('waMeUrl' in authStatus, false);
 
   // 5) Enqueue Sound Sticker + test idempotency + verify field 26 on relayed protobuf + test DELIVERY_ACK
   const sendPayload = buildMultipart([
@@ -365,9 +394,12 @@ test('Queue cancels queued job prior to sending without relaying', async (t) => 
 
   const png = await fs.readFile(path.join(fixturesDir, 'transparency.png'));
   const wav = await fs.readFile(path.join(soundsDir, 'pop.wav'));
-  runtime.authService.requestAuthorizationChallenge('+5511988887777');
-  const pendingStatus = runtime.authService.getStatus('+5511988887777');
-  runtime.authService.confirmByPhoneAndCode('+5511988887777', pendingStatus.pendingChallengeCode!);
+  const { challenge } = runtime.authService.requestAuthorizationChallenge('+5511988887777');
+  assert.ok(challenge);
+  assert.equal(runtime.authService.handleIncomingWhatsAppAuthorization({
+    senderJid: '5511988887777@s.whatsapp.net',
+    text: challenge.prefilledMessage,
+  }).confirmed, true);
 
   const jobA = runtime.jobService.enqueue({
     recipientPhone: '+5511988887777',

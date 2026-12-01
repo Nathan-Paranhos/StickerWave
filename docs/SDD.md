@@ -5,13 +5,18 @@
 | Campo | Definição |
 |---|---|
 | Organização | Aithos Tech |
-| Status | Especificação proposta, não certificação de implementação |
+| Status | Especificação histórica/proposta; não é certificação de implementação |
 | Plataforma | Web responsiva + backend Node leve (Prisma) |
 | Hospedagem | Render / Fly / Railway / VPS único ($0–free tier) ou Vercel/Neon Postgres grátis |
 | Idiomas | PT-BR e EN-US |
 | Licença proposta | MIT (código); CC0 ou CC BY 4.0 (sons) |
 | Identidade | StickerWave / Wavi / Seus memes ganharam voz |
 | Revisão | 3.0: conta obrigatória, Prisma zero-custo (SQLite / Postgres grátis) e mídia local |
+
+> Esta especificação antecede a sessão hospedada por usuário que existe
+> parcialmente no código atual. Para estado, evidência e pendências atuais,
+> consulte [docs/engineering/CURRENT_STATE.md](engineering/CURRENT_STATE.md) e
+> [docs/engineering/REQUIREMENTS_TRACEABILITY.md](engineering/REQUIREMENTS_TRACEABILITY.md).
 
 ## 1. Visão do produto
 

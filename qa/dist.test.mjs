@@ -4,14 +4,14 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDistributionServer } from '../scripts/serve.mjs';
+import { closeDistributionServer, createDistributionServer } from '../scripts/serve.mjs';
 
 test('the production build serves deep links, assets, security headers and protected API', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'stickerwave-dist-'));
   const dbUrl = `file:${join(dir, 'dist.db').replace(/\\/g, '/')}`;
   const server = createDistributionServer({ databaseUrl: dbUrl });
   t.after(async () => {
-    await new Promise(resolve => server.close(resolve));
+    await closeDistributionServer(server);
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   });
   server.listen(0, '127.0.0.1');

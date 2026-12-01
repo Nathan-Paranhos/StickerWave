@@ -1,5 +1,11 @@
 # ADR-019: Gateway Isolado em Node.js/TypeScript para Figurinhas Sonoras no WhatsApp
 
+> **Escopo atual:** esta decisão documenta o gateway legado de bot central.
+> O fluxo web pretendido agora usa sessões individuais, por usuário autenticado,
+> através do provider do gateway. `ENABLE_WA_BOT` permanece separado e
+> desabilitado por padrão; esta ADR não autoriza uma conta central compartilhada.
+> Veja [estado atual](../engineering/CURRENT_STATE.md).
+
 ## Contexto
 
 O frontend do StickerWave foi projetado originalmente para execução local-first no navegador e hospedagem estática no Netlify (`dist/` + Netlify Functions leves para autenticação e metadados). Entretanto, o envio direto de figurinhas sonoras nativas para o WhatsApp requer:
@@ -17,8 +23,13 @@ O frontend do StickerWave foi projetado originalmente para execução local-firs
 
 ## Consequências
 
-- **Positivas:** o frontend continua funcionando no Netlify caso o gateway esteja offline (fallback para `.wastickers` e MP4 local preservado); concorrência pesada de FFmpeg fica fora da thread principal da UI; envio gera exatamente uma figurinha sonora nativa.
+- **Positivas:** o frontend continua funcionando no Netlify caso o gateway esteja offline (fallback para `.wastickers` e MP4 local preservado); concorrência pesada de FFmpeg fica fora da thread principal da UI; o protocolo foi implementado para compor uma mensagem de figurinha sonora.
 - **Negativas:** o gateway exige infraestrutura de container/VPS persistente (Docker) com volume para sessão e SQLite; uso da biblioteca não oficial Baileys requer testes de regressão a cada atualização.
+
+**Limite de evidência:** testes de serialização e transporte simulado não
+comprovam aceitação, entrega, reprodução, favorito ou encaminhamento em um
+cliente WhatsApp real. A integração permanece experimental até a homologação
+descrita em `docs/engineering/SOUND_STICKER_RESEARCH.md`.
 
 ## Gatilho de revisão
 

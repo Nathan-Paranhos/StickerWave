@@ -11,6 +11,11 @@ export interface GatewayConfig {
   enableSoundStickers: boolean;
   soundStickerProtocol: SoundStickerProtocolStrategy;
   enableWaBot: boolean;
+  enableWaUserSessions?: boolean;
+  enableExperimentalWaSoundSend?: boolean;
+  userGatewaySecret?: string;
+  maxUserSessions?: number;
+  userSessionIdleMs?: number;
   adminSecret: string;
   publicToken: string;
   sessionSecret: string;
@@ -47,6 +52,10 @@ export interface GatewayConfig {
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
 const FALSE_VALUES = new Set(['0', 'false', 'no', 'off']);
 
+function isPlaceholderSecret(value: string): boolean {
+  return /^(change-me|your|replace|example|dev)-/i.test(value);
+}
+
 export function parseFlag(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined) return fallback;
   const normalized = String(raw).trim().toLowerCase();
@@ -76,6 +85,21 @@ export function loadEnvFileIfPresent(filePath = path.resolve(process.cwd(), '.en
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): GatewayConfig {
+  const nodeEnv = env.NODE_ENV || 'development';
+  const adminSecret = env.GATEWAY_ADMIN_SECRET || 'dev-admin-secret-change-in-prod';
+  const sessionSecret = env.GATEWAY_SESSION_SECRET || 'dev-session-secret-change-in-prod-32b';
+  if (nodeEnv === 'production') {
+    if (adminSecret.length < 32 || isPlaceholderSecret(adminSecret)) {
+      throw new Error('Production requires a unique GATEWAY_ADMIN_SECRET of at least 32 characters.');
+    }
+    if (
+      sessionSecret.length < 32 ||
+      isPlaceholderSecret(sessionSecret) ||
+      sessionSecret === adminSecret
+    ) {
+      throw new Error('Production requires a unique GATEWAY_SESSION_SECRET of at least 32 characters.');
+    }
+  }
   const dataDir = path.resolve(cwd, env.DATA_DIR || './data');
   const sessionDir = path.resolve(cwd, env.SESSION_DIR || path.join(dataDir, 'session'));
   const dbPath = path.resolve(cwd, env.DB_PATH || path.join(dataDir, 'gateway.db'));
@@ -90,7 +114,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
   );
 
   return Object.freeze({
-    nodeEnv: env.NODE_ENV || 'development',
+    nodeEnv,
     host: env.HOST || '127.0.0.1',
     port: parseNumber(env.PORT, 3001, { min: 0, max: 65535 }),
     publicBaseUrl: (env.PUBLIC_BASE_URL || `http://127.0.0.1:${env.PORT || 3001}`).replace(/\/+$/, ''),
@@ -104,9 +128,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd = process.c
         ? 'sticker-26'
         : 'envelope-134',
     enableWaBot: parseFlag(env.ENABLE_WA_BOT, false),
-    adminSecret: env.GATEWAY_ADMIN_SECRET || 'dev-admin-secret-change-in-prod',
+    enableWaUserSessions: parseFlag(env.ENABLE_WA_USER_SESSIONS, false),
+    enableExperimentalWaSoundSend: parseFlag(env.ENABLE_EXPERIMENTAL_WA_SOUND_SEND, false),
+    userGatewaySecret: env.WA_USER_GATEWAY_SECRET?.trim(),
+    maxUserSessions: Math.floor(parseNumber(env.WA_USER_MAX_SESSIONS, 8, { min: 1, max: 32 })),
+    userSessionIdleMs: parseNumber(env.WA_USER_SESSION_IDLE_MS, 900_000, { min: 60_000, max: 3_600_000 }),
+    adminSecret,
     publicToken: (env.GATEWAY_PUBLIC_TOKEN || '').trim(),
-    sessionSecret: env.GATEWAY_SESSION_SECRET || 'dev-session-secret-change-in-prod-32b',
+    sessionSecret,
     dataDir,
     sessionDir,
     dbPath,

@@ -133,25 +133,6 @@ export async function fetchSiteGatewayConfig(): Promise<{ gatewayUrl: string | n
   return { gatewayUrl: null, source: 'none' };
 }
 
-export async function publishPublicGatewayUrl(gatewayUrl: string | null, adminSecret: string): Promise<string | null> {
-  const res = await fetch('/api/gateway/config', {
-    method: 'PUT',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ gatewayUrl, adminSecret }),
-  });
-  const payload = (await res.json().catch(() => null)) as { ok?: boolean; gatewayUrl?: string | null; error?: string; code?: string } | null;
-  if (!res.ok) {
-    const code = payload?.code || `GW-${res.status}`;
-    const msg = payload?.error || 'Não foi possível publicar a URL do Gateway no site.';
-    logError('gateway', 'publish_gateway_url_failed', { code, detail: msg, meta: { status: res.status } });
-    throw new GatewayClientError(res.status, code, msg);
-  }
-  logInfo('gateway', 'publish_gateway_url_succeeded', { configured: Boolean(payload?.gatewayUrl) });
-  resolvedGatewayCache = sanitizeGatewayBaseUrl(payload?.gatewayUrl) || DEFAULT_GATEWAY_BASE;
-  return payload?.gatewayUrl ?? null;
-}
-
 function getOptionalPublicToken(): string {
   return ((import.meta.env.VITE_WHATSAPP_GATEWAY_TOKEN as string | undefined) || '').trim();
 }
@@ -450,17 +431,6 @@ export function getRecipientAuthorizationStatus(phone: string): Promise<Recipien
   );
 }
 
-export function confirmRecipientAuthorizationCode(
-  phone: string,
-  code: string,
-): Promise<RecipientAuthorizationStatusResponse> {
-  return gwFetch<RecipientAuthorizationStatusResponse>('/api/v1/recipients/authorization-confirm', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ phone, code }),
-  });
-}
-
 export async function sendSoundStickerJob(params: {
   recipientPhone: string;
   visualBlob: Blob;
@@ -666,7 +636,7 @@ export async function renderProjectMediaForGateway(
   project: Project,
   assets: ReadonlyMap<string, StoredAsset>,
   signal: AbortSignal,
-  options: { frameMs?: number; skipVisual?: boolean } = {},
+  options: { frameMs?: number; skipVisual?: boolean; requireRenderedVisual?: boolean } = {},
 ): Promise<{
   visualBlob: Blob;
   visualName: string;
@@ -718,6 +688,7 @@ export async function renderProjectMediaForGateway(
           visualBlob = webpAnimation(frames, SIZE, SIZE);
           visualName = 'composition-animated.webp';
         } else {
+          if (options.requireRenderedVisual) throw new Error('This browser cannot encode the composed animation.');
           // Fallback when browser lacks canvas WebP frame encoding (e.g. legacy Safari): send original animated asset
           const primaryAnimated = visualLayers(project).find(
             (l) => l.kind === 'media' && !project.hidden.includes(l.id) && assets.get(l.asset)?.blob,

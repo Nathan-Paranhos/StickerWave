@@ -1,5 +1,12 @@
 # Protocolo de Figurinhas Sonoras — StickerWave Core & Gateway (v2)
 
+> **Estado:** protocolo reversamente observado e experimental. As estruturas e
+> limites abaixo não são uma especificação oficial pública do WhatsApp. Os
+> testes locais verificam bytes e serialização, não aceitação, entrega ou
+> reprodução. Relatos de repositórios/issues de terceiros são evidência
+> comunitária, não homologação do StickerWave. Consulte
+> [pesquisa atual](../engineering/SOUND_STICKER_RESEARCH.md).
+
 ## 1. Descoberta técnica: por que WebP puro não transporta áudio
 
 O formato RIFF/WebP padrão suporta quadros estáticos (`VP8 `/`VP8L`), canal alfa (`ALPH`), animações (`VP8X`/`ANIM`/`ANMF`) e metadados `EXIF`/`XMP`. Ele **não possui stream de áudio decodificável nativamente pelo WhatsApp dentro do arquivo `.webp`**. Da mesma forma, envio sequencial (`StickerMessage` seguido de `AudioMessage`) não vincula o toque na figurinha à reprodução sonora.
@@ -53,4 +60,9 @@ Implementado em [webp-exif.ts](../../apps/whatsapp-gateway/src/media/webp-exif.t
 ## 6. Riscos e fronteira real de dispositivos
 
 - As APIs oficiais de pacote (`ENABLE_STICKER_PACK` no Android via `ContentProvider` e `UIPasteboard` no iOS) aceitam somente pacotes estáticos/animados (3 a 30 figurinhas WebP) e **não transportam trilha de áudio**.
-- Logo, a transmissão de uma figurinha sonora real para dentro do WhatsApp sem apps de terceiros depende do gateway/bot multidispositivo conectado via QR Code (`ENABLE_WA_BOT=true`). Nesta instância pública, `ENABLE_WA_BOT=false` por padrão para preservar os usuários finais.
+- O envio experimental no código atual passa pelo provider Baileys da sessão
+individual autenticada (`ENABLE_WA_USER_SESSIONS` e
+`ENABLE_EXPERIMENTAL_WA_SOUND_SEND`). O gateway/bot central legado usa
+`ENABLE_WA_BOT` separadamente e não é requisito do fluxo web. Todas as flags
+permanecem desligadas por padrão em produção; nenhum caminho está homologado
+para envio ao destinatário real.

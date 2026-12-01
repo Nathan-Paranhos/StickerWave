@@ -46,6 +46,16 @@ test('FFmpegAdapter validates capabilities with libwebp and libopus installed', 
   assert.equal(caps.encoders.libopus, true);
 });
 
+test('FFmpegAdapter stops a running worker on timeout or cancellation', async () => {
+  const unboundedSilence = ['-f', 'lavfi', '-i', 'anullsrc', '-f', 'null', '-'];
+  await assert.rejects(ffmpeg.run(unboundedSilence, { timeoutMs: 50 }), /timed out/);
+
+  const controller = new AbortController();
+  const conversion = ffmpeg.run(unboundedSilence, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(conversion, /cancelled by AbortSignal/);
+});
+
 test('CompositionPipeline processes PNG transparency + WAV into EXIF-tagged 1-frame animated WebP + Ogg/Opus', async () => {
   const config = loadConfig();
   const pipeline = new CompositionPipeline(ffmpeg, config);
@@ -132,6 +142,17 @@ test('CompositionPipeline rejects corrupted and oversized inputs safely', async 
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('CompositionPipeline rejects source audio longer than HARD_MAX_SECONDS independently of output trim', async () => {
+  const config = loadConfig({ ...process.env, HARD_MAX_SECONDS: '1' });
+  const pipeline = new CompositionPipeline(ffmpeg, config);
+  const visualBytes = await fs.readFile(path.join(repoFixtures, 'transparency.png'));
+  const audioBytes = await fs.readFile(path.resolve(process.cwd(), '../../public/sounds/tada.wav'));
+  await assert.rejects(
+    pipeline.process({ visualBytes, audioBytes, audioOptions: { trimEndMs: 500 } }),
+    /Audio duration exceeds the source limit/,
+  );
 });
 
 test('CompositionPipeline processes PNG + MP3, JPEG + WAV, MP4 + original audio, silent audio, and mismatched durations', async () => {

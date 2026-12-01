@@ -1,18 +1,26 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { Readable } from 'node:stream';
 import {
   buildSessionCookie, hashPassword, hashSessionToken, newSessionToken,
   parseCookies, publicUser, SESSION_COOKIE, SESSION_TTL_SECONDS, verifyPassword,
 } from './auth.mjs';
 import { createPrismaStore, isDataStore } from './stores.mjs';
+import { handlePersonalWhatsApp, isPersonalWhatsAppPath } from './personal-whatsapp.mjs';
 
 const MAX_BODY_BYTES = 384 * 1024;
+const AUTH_RATE_LIMITS = new Map();
+const AUTH_WINDOWS = {
+  login: { ip: { count: 60, ms: 15 * 60_000 }, identity: { count: 10, ms: 15 * 60_000 } },
+  register: { ip: { count: 100, ms: 60 * 60_000 }, identity: { count: 3, ms: 60 * 60_000 } },
+};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SOUND_ID_RE = /^[a-z0-9-]{1,64}$/;
 
 const registerSchema = z.object({
   name: z.string().trim().min(2).max(80),
   email: z.string().trim().toLowerCase().email().max(160),
-  password: z.string().min(6).max(128),
+  password: z.string().min(8).max(128),
   confirmPassword: z.string().optional(),
 }).refine(data => data.confirmPassword === undefined || data.password === data.confirmPassword, {
   message: 'Password mismatch',
@@ -37,11 +45,6 @@ const projectSaveSchema = z.object({
 });
 
 const favoriteSchema = z.object({ favorite: z.boolean() });
-const gatewayConfigSchema = z.object({
-  gatewayUrl: z.string().trim().max(300).nullable(),
-  adminSecret: z.string().min(6).max(256),
-});
-
 function isDisallowedGatewayHost(hostname) {
   const lower = hostname.toLowerCase();
   if (lower === '169.254.169.254' || lower === 'metadata.google.internal' || lower.endsWith('.internal')) return true;
@@ -60,6 +63,11 @@ function validatePublicGatewayUrl(raw, allowLocalHttp) {
   const isHttps = parsed.protocol === 'https:';
   const isLocalHttp = allowLocalHttp && parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
   if (!isHttps && !isLocalHttp) return undefined;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!allowLocalHttp && (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.startsWith('127.') || hostname === '[::1]')) {
+    return undefined;
+  }
   if (isDisallowedGatewayHost(parsed.hostname)) return undefined;
   return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
@@ -82,6 +90,38 @@ function jsonResponse(status, body, headers = {}) {
       ...headers,
     },
   };
+}
+
+function consumeAuthLimit(key, limit, now = Date.now()) {
+  const entry = AUTH_RATE_LIMITS.get(key);
+  if (!entry || entry.resetAt <= now) {
+    AUTH_RATE_LIMITS.set(key, { count: 1, resetAt: now + limit.ms });
+    return 0;
+  }
+  if (entry.count >= limit.count) return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+  entry.count += 1;
+  return 0;
+}
+
+function checkAuthRateLimit(scope, clientIp, identity) {
+  const limits = AUTH_WINDOWS[scope];
+  const now = Date.now();
+  for (const [key, entry] of AUTH_RATE_LIMITS) {
+    if (entry.resetAt <= now) AUTH_RATE_LIMITS.delete(key);
+  }
+  if (AUTH_RATE_LIMITS.size > 10_000) {
+    const oldest = [...AUTH_RATE_LIMITS.entries()]
+      .sort((a, b) => a[1].resetAt - b[1].resetAt)
+      .slice(0, AUTH_RATE_LIMITS.size - 10_000);
+    for (const [key] of oldest) AUTH_RATE_LIMITS.delete(key);
+  }
+
+  const ipHash = createHash('sha256').update(clientIp || 'unknown').digest('hex');
+  const retryAfterIp = consumeAuthLimit(`${scope}:ip:${ipHash}`, limits.ip, now);
+  const retryAfterIdentity = identity
+    ? consumeAuthLimit(`${scope}:identity:${createHash('sha256').update(identity).digest('hex')}`, limits.identity, now)
+    : 0;
+  return Math.max(retryAfterIp, retryAfterIdentity);
 }
 
 async function readNodeBody(request) {
@@ -145,7 +185,7 @@ async function createSessionCookie(store, userId, secure) {
   return buildSessionCookie(token, { secure });
 }
 
-export async function handleApiCore({ method = 'GET', pathname, headers, bodyText = '', requestUrl, store }) {
+export async function handleApiCore({ method = 'GET', pathname, headers, bodyText = '', requestUrl, store, clientIp = '' }) {
   const normalizedPath = normalizeApiPath(pathname);
   const secure = isSecureRequest(headers, requestUrl);
 
@@ -160,62 +200,18 @@ export async function handleApiCore({ method = 'GET', pathname, headers, bodyTex
     }
 
     if (normalizedPath === '/api/gateway/config' && method === 'GET') {
-      const envUrl = (process.env.WHATSAPP_GATEWAY_URL || '').trim().replace(/\/+$/, '');
-      const stored = typeof store.getGatewayConfig === 'function' ? await store.getGatewayConfig() : null;
+      const gatewayUrl = validatePublicGatewayUrl((process.env.WHATSAPP_GATEWAY_URL || '').trim(), !secure) || null;
       return jsonResponse(200, {
-        gatewayUrl: envUrl || stored?.gatewayUrl || null,
-        source: envUrl ? 'env' : stored?.gatewayUrl ? 'store' : 'none',
+        gatewayUrl,
+        source: gatewayUrl ? 'env' : 'none',
       });
     }
 
     if (normalizedPath === '/api/gateway/config' && method === 'PUT') {
-      if ((process.env.WHATSAPP_GATEWAY_URL || '').trim()) {
-        return jsonResponse(403, {
-          code: '7001',
-          error: 'Gateway URL is managed by server environment configuration.',
-        });
-      }
-      const parsed = gatewayConfigSchema.safeParse(parseJsonText(bodyText));
-      if (!parsed.success) {
-        return jsonResponse(400, { code: '4002', error: 'Invalid gateway configuration payload.' });
-      }
-      const cleanUrl = validatePublicGatewayUrl(parsed.data.gatewayUrl, !secure);
-      if (cleanUrl === undefined) {
-        return jsonResponse(400, {
-          code: '4002',
-          error: 'Gateway URL must be a valid public HTTPS URL (or localhost HTTP in local development).',
-        });
-      }
-      const existing = typeof store.getGatewayConfig === 'function' ? await store.getGatewayConfig() : null;
-      const targetVerifyUrl = cleanUrl || existing?.gatewayUrl;
-      if (targetVerifyUrl) {
-        try {
-          const verifyRes = await fetch(`${targetVerifyUrl}/api/v1/admin/whatsapp/auth/verify`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${parsed.data.adminSecret}` },
-            signal: AbortSignal.timeout(6000),
-          });
-          if (!verifyRes.ok) {
-            console.warn('[StickerWave:API] gateway_config_verify_rejected', { status: verifyRes.status });
-            return jsonResponse(401, {
-              code: '7001',
-              error: 'Target WhatsApp Gateway rejected the provided GATEWAY_ADMIN_SECRET.',
-            });
-          }
-        } catch (verifyErr) {
-          console.warn('[StickerWave:API] gateway_config_verify_unreachable', {
-            error: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
-          });
-          return jsonResponse(502, {
-            code: '6001',
-            error: 'Could not reach the specified WhatsApp Gateway URL over HTTPS to verify admin authorization.',
-          });
-        }
-      }
-      if (typeof store.setGatewayConfig === 'function') {
-        await store.setGatewayConfig({ gatewayUrl: cleanUrl, updatedAt: new Date().toISOString() });
-      }
-      return jsonResponse(200, { ok: true, gatewayUrl: cleanUrl });
+      return jsonResponse(403, {
+        code: '7001',
+        error: 'Gateway URL is managed by server environment configuration.',
+      });
     }
 
     const cookies = parseCookies(readHeader(headers, 'cookie'));
@@ -233,6 +229,10 @@ export async function handleApiCore({ method = 'GET', pathname, headers, bodyTex
         return jsonResponse(400, { code: mismatch ? '7005' : '7002', error: mismatch ? 'Passwords do not match' : 'Invalid account details' });
       }
       const { name, email, password } = parsed.data;
+      const retryAfter = checkAuthRateLimit('register', clientIp, email);
+      if (retryAfter) {
+        return jsonResponse(429, { code: '7006', error: 'Too many account creation attempts' }, { 'Retry-After': String(retryAfter) });
+      }
       const passwordHash = await hashPassword(password);
       const outcome = await store.createUser({ name, email, passwordHash });
       if (outcome.conflict) {
@@ -248,6 +248,10 @@ export async function handleApiCore({ method = 'GET', pathname, headers, bodyTex
         return jsonResponse(400, { code: '7002', error: 'Invalid login format' });
       }
       const { email, password } = parsed.data;
+      const retryAfter = checkAuthRateLimit('login', clientIp, email);
+      if (retryAfter) {
+        return jsonResponse(429, { code: '7006', error: 'Too many login attempts' }, { 'Retry-After': String(retryAfter) });
+      }
       const user = await store.findUserByEmail(email);
       if (!user || !(await verifyPassword(password, user.passwordHash))) {
         return jsonResponse(401, { code: '7001', error: 'Invalid credentials' });
@@ -351,15 +355,12 @@ export async function handleApiCore({ method = 'GET', pathname, headers, bodyTex
 }
 
 export async function runGatewayKeepalive({
-  store = null,
   env = process.env,
   fetchImpl = fetch,
   allowLocalHttp = false,
   timeoutMs = 12_000,
 } = {}) {
-  const envUrl = (env?.WHATSAPP_GATEWAY_URL || '').trim().replace(/\/+$/, '');
-  const stored = !envUrl && typeof store?.getGatewayConfig === 'function' ? await store.getGatewayConfig() : null;
-  const rawUrl = envUrl || stored?.gatewayUrl || '';
+  const rawUrl = (env?.WHATSAPP_GATEWAY_URL || '').trim();
   if (!rawUrl) {
     return { ok: true, skipped: true, reason: 'unconfigured' };
   }
@@ -371,6 +372,7 @@ export async function runGatewayKeepalive({
   try {
     const res = await fetchImpl(`${cleanUrl}/health`, {
       method: 'GET',
+      redirect: 'error',
       headers: { 'User-Agent': 'StickerWave-Keepalive/1.0' },
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -389,6 +391,23 @@ export async function handleApiRequest(request, response, pathname, dbOrStore) {
   const store = isDataStore(dbOrStore) ? dbOrStore : createPrismaStore(dbOrStore);
   let res;
   try {
+    if (isPersonalWhatsAppPath(pathname)) {
+      const controller = new AbortController();
+      const abort = () => { if (!response.writableEnded) controller.abort(); };
+      response.on('close', abort);
+      try {
+        const result = await handlePersonalWhatsApp({
+          method: request.method, pathname, headers: new Headers(request.headers), store,
+          sameOrigin: checkSameOrigin(request.headers, request.url),
+          body: () => Readable.toWeb(request), signal: controller.signal,
+        });
+        const payload = await result.text();
+        if (!response.destroyed) response.writeHead(result.status, Object.fromEntries(result.headers)).end(payload);
+      } finally {
+        response.off('close', abort);
+      }
+      return;
+    }
     const bodyText = request.method !== 'GET' && request.method !== 'HEAD' ? await readNodeBody(request) : '';
     res = await handleApiCore({
       method: request.method ?? 'GET',
@@ -397,6 +416,7 @@ export async function handleApiRequest(request, response, pathname, dbOrStore) {
       bodyText,
       requestUrl: request.url,
       store,
+      clientIp: request.socket.remoteAddress ?? '',
     });
   } catch (error) {
     const status = error?.status ?? 500;
@@ -417,14 +437,30 @@ export async function handleApiRequest(request, response, pathname, dbOrStore) {
 export async function handleWebApiRequest(request, dbOrStore) {
   const store = isDataStore(dbOrStore) ? dbOrStore : createPrismaStore(dbOrStore);
   const url = new URL(request.url);
+  const pathname = decodeURIComponent(url.pathname);
+  const normalizedPath = normalizeApiPath(pathname);
+  if (isPersonalWhatsAppPath(normalizedPath)) {
+    try {
+      return await handlePersonalWhatsApp({
+        method: request.method, pathname: normalizedPath, headers: request.headers, store,
+        sameOrigin: checkSameOrigin(request.headers, request.url),
+        body: request.body ? () => request.body : null, signal: request.signal,
+      });
+    } catch {
+      return Response.json({ ok: false, message: 'Serviço indisponível.' }, {
+        status: 503, headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+  }
   const bodyText = request.method !== 'GET' && request.method !== 'HEAD' ? await request.text() : '';
   const res = await handleApiCore({
     method: request.method,
-    pathname: decodeURIComponent(url.pathname),
+    pathname,
     headers: request.headers,
     bodyText,
     requestUrl: request.url,
     store,
+    clientIp: request.headers.get('x-nf-client-connection-ip') ?? '',
   });
   return new Response(res.payload, { status: res.status, headers: res.headers });
 }

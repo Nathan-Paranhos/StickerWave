@@ -703,3 +703,36 @@ progress { height: 13px; width: 100%; accent-color: #6a923b; }
 [data-theme="dark"] .diag-logs-empty { color: #c7d8c1; }
 [data-theme="dark"] .diag-logs-pre { background: #0d110c; color: #e4f2db; border: 1px solid #2e3b2c; }
 
+.personal-wa-qr {
+  display: grid;
+  justify-items: start;
+  gap: .5rem;
+}
+.personal-wa-qr img {
+  max-width: 100%;
+  height: auto;
+  border-radius: .5rem;
+}
+.personal-wa-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: .65rem;
+  margin-block: 1rem;
+}
+.personal-wa-consent input {
+  flex: 0 0 auto;
+  margin-top: .25em;
+  accent-color: #318558;
+}
+.personal-wa-preview, .personal-wa-form {
+  display: grid;
+  gap: .75rem;
+  justify-items: start;
+  margin-block: 1rem;
+}
+.personal-wa-preview canvas {
+  width: min(100%, 12rem);
+  height: auto;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  border-radius: 1rem;
+}

@@ -15,6 +15,16 @@ export const WHATSAPP_CONNECTION_STATUSES = [
 
 export type WhatsAppConnectionStatus = (typeof WHATSAPP_CONNECTION_STATUSES)[number];
 
+export interface PersonalWhatsAppStatus {
+  status: WhatsAppConnectionStatus;
+  linked: boolean;
+  qrCodeDataUrl: string | null;
+  qrExpiresAt: string | null;
+  capabilities: { sticker: boolean; soundSticker: 'unverified' | 'experimental' };
+}
+
+export type PersonalSendStatus = 'PROCESSING' | 'SENDING' | 'RELAYED' | 'FAILED' | 'UNKNOWN';
+
 export const STICKER_JOB_STATUSES = [
   'QUEUED',
   'VALIDATING',
@@ -42,6 +52,8 @@ export const TERMINAL_JOB_STATUSES: ReadonlySet<StickerJobStatus> = new Set([
 
 export const GATEWAY_ERROR_CODES = {
   UNAUTHORIZED_ADMIN: 'GW-4010',
+  UNAUTHORIZED_GATEWAY: 'GW-4010',
+  INVALID_SESSION: 'GW-4011',
   FORBIDDEN_ORIGIN: 'GW-4030',
   RECIPIENT_NOT_AUTHORIZED: 'GW-4031',
   INVALID_PHONE: 'GW-4001',
@@ -52,8 +64,10 @@ export const GATEWAY_ERROR_CODES = {
   AUDIO_EXTRACTION_FAILED: 'GW-4221',
   FFMPEG_FAILED: 'GW-5001',
   PROTOCOL_UNSUPPORTED: 'GW-5010',
+  PAIRING_CODE_FAILED: 'GW-5020',
   WHATSAPP_NOT_CONNECTED: 'GW-5030',
   SOUND_STICKERS_DISABLED: 'GW-5031',
+  CHROMIUM_UNAVAILABLE: 'GW-5032',
   RATE_LIMITED: 'GW-4290',
   JOB_NOT_FOUND: 'GW-4040',
   JOB_NOT_CANCELLABLE: 'GW-4090',
@@ -182,8 +196,6 @@ export interface PhoneValidationResult {
 export interface RecipientAuthorizationChallenge {
   challengeId: string;
   recipientMasked: string;
-  e164: string;
-  code: string;
   expiresAt: string;
   authorized: boolean;
   botNumberConfigured: boolean;
@@ -197,10 +209,7 @@ export interface RecipientAuthorizationStatusResponse {
   masked: string;
   authorized: boolean;
   authorizedAt: string | null;
-  pendingChallengeCode: string | null;
   pendingExpiresAt: string | null;
-  waMeUrl: string | null;
-  prefilledMessage: string | null;
 }
 
 export interface GatewayMetricsSnapshot {
@@ -220,11 +229,23 @@ export interface GatewayMetricsSnapshot {
 export const CLOUD_MEDIA_FORMATS = ['webp', 'opus', 'mp4', 'wastickers'] as const;
 export type CloudMediaFormat = (typeof CLOUD_MEDIA_FORMATS)[number];
 
+export type GatewayEngineKind = 'baileys-cloud' | 'whatsapp-web.js';
+
+export type SoundStickerFallbackMode = 'sticker-plus-audio-or-mp4' | 'none';
+
 export interface GatewayCapabilitiesResponse {
   cloudMediaEnabled?: boolean;
   cloudFormats?: CloudMediaFormat[];
   whatsappBotEnabled?: boolean;
+  engine?: GatewayEngineKind;
+  pairingCodeSupported?: boolean;
+  qrSupported?: boolean;
   soundStickersEnabled: boolean;
+  soundStickerEmbeddedSupported?: boolean;
+  soundStickerFallbackMode?: SoundStickerFallbackMode;
+  chromiumRequired?: boolean;
+  chromiumDetected?: boolean;
+  limitations?: string[];
   ffmpegVersion: string | null;
   encoders: {
     libwebp: boolean;
@@ -367,3 +388,118 @@ export interface AddToWhatsAppResponse {
   encodedSticker: EncodedSoundSticker | null;
   packManifest: WhatsAppPackManifest | null;
 }
+
+export interface UserGatewayConfigView {
+  configured: boolean;
+  userId: string;
+  sessionId: string;
+  gatewayUrl: string;
+  gatewayToken: string | null;
+  tokenPreview: string | null;
+  hasToken: boolean;
+  updatedAt: string | null;
+}
+
+export interface UserGatewayConfigBundle {
+  version: 1;
+  userId: string;
+  sessionId: string;
+  gatewayToken: string;
+  host: string;
+  port: number;
+  gatewayUrl: string;
+  cloudMediaUrl: string | null;
+  allowedOrigins: string[];
+}
+
+export interface UserGatewayConfigResponse {
+  gateway: UserGatewayConfigView;
+  recommendedConfig?: UserGatewayConfigBundle;
+}
+
+export interface UserGatewayRotateResponse {
+  gateway: UserGatewayConfigView;
+  configBundle: UserGatewayConfigBundle;
+  envText: string;
+}
+
+export interface CloudGatewayPublicConfigResponse {
+  gatewayUrl: string | null;
+  cloudMediaUrl: string | null;
+  source: 'env' | 'store' | 'unset';
+}
+
+export const LOCAL_GATEWAY_CONNECTION_STATUSES = [
+  ...WHATSAPP_CONNECTION_STATUSES,
+  'WAITING_PAIRING_CODE',
+] as const;
+
+export type LocalGatewayConnectionStatus = (typeof LOCAL_GATEWAY_CONNECTION_STATUSES)[number];
+
+export interface LocalGatewayStatusSnapshot {
+  engine: 'whatsapp-web.js';
+  sessionId: string;
+  status: LocalGatewayConnectionStatus;
+  whatsappConnected: boolean;
+  connectedPhoneMasked: string | null;
+  connectedPushName: string | null;
+  qrCodeDataUrl: string | null;
+  qrExpiresAt: string | null;
+  qrGeneration: number;
+  pairingCode: string | null;
+  pairingCodeIssuedAt: string | null;
+  pairingPhoneMasked: string | null;
+  chromiumExecutablePath: string | null;
+  chromiumReady: boolean;
+  lastError: string | null;
+  lastErrorCode: string | null;
+  reconnectAttempts: number;
+  sessionPersisted: boolean;
+  connectedAt: string | null;
+  updatedAt: string;
+}
+
+export interface LocalGatewayPairingCodeRequest {
+  phoneNumber: string;
+}
+
+export interface LocalGatewayPairingCodeResponse {
+  ok: true;
+  pairingCode: string;
+  phoneMasked: string;
+  snapshot: LocalGatewayStatusSnapshot;
+}
+
+export interface LocalGatewayHealthResponse {
+  ok: true;
+  service: '@stickerwave/local-gateway';
+  version: string;
+  timestamp: string;
+  uptimeSec: number;
+}
+
+export interface LocalGatewayReadyResponse {
+  ready: boolean;
+  engine: 'whatsapp-web.js';
+  whatsappConnected: boolean;
+  status: LocalGatewayConnectionStatus;
+  sessionConfigured: boolean;
+  sessionId?: string;
+  chromiumReady: boolean;
+  chromiumSource?: string | null;
+  reasons: string[];
+}
+
+export interface LocalGatewayErrorEnvelope extends GatewayErrorEnvelope {
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export type LocalGatewayConnectionEvent =
+  | { type: 'snapshot'; snapshot: LocalGatewayStatusSnapshot; timestamp: string }
+  | { type: 'qr'; qrCodeDataUrl: string; qrExpiresAt: string; qrGeneration: number; timestamp: string }
+  | { type: 'pairing_code'; pairingCode: string; phoneMasked: string; timestamp: string }
+  | { type: 'job'; job: StickerSendJobSummary; timestamp: string }
+  | { type: 'error'; code: string; message: string; timestamp: string };

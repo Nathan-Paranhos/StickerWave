@@ -14,7 +14,7 @@ import type {
 import type { GatewayConfig } from '../config.js';
 import { createStoredZip } from '../utils/zip-store.js';
 import { AnimationProcessor } from './animation-processor.js';
-import type { FFmpegAdapter } from './ffmpeg-adapter.js';
+import { MAX_VISUAL_PIXELS, type FFmpegAdapter } from './ffmpeg-adapter.js';
 import { AudioProcessor, type ProcessedAudioResult } from './audio-processor.js';
 import { ImageProcessor, type ProcessedVisualResult } from './image-processor.js';
 import { sniffMediaBytes, type DetectedMediaKind } from './magic-bytes.js';
@@ -91,6 +91,7 @@ export class CompositionPipeline {
     visualBytes: Buffer,
     signal?: AbortSignal,
   ): Promise<{ visualPath: string; visualKind: DetectedMediaKind; isAnimated: boolean; durationSec: number | null }> {
+    signal?.throwIfAborted();
     if (visualBytes.byteLength === 0) {
       throw new Error('Visual payload is empty.');
     }
@@ -112,22 +113,37 @@ export class CompositionPipeline {
 
     if (visualSniff.kind === 'webp') {
       const info = inspectWebpBuffer(visualBytes);
+      if (info?.width && info.height && info.width * info.height > MAX_VISUAL_PIXELS) {
+        throw new Error('Visual dimensions exceed the maximum pixel count.');
+      }
       isAnimated = Boolean(info?.animated);
       if (isAnimated) {
         durationSec = info && info.durationSec > 0 ? info.durationSec : null;
+        if (durationSec && durationSec > this.config.hardMaxSeconds) {
+          throw new Error('Visual duration exceeds the source limit.');
+        }
         const canNativeDecode = await this.ffmpeg
-          .probe(rawPath)
+          .probe(rawPath, undefined, signal)
           .then((p) => Number(p.streams?.[0]?.nb_frames || 0) > 1 || Number(p.format?.duration || 0) > 0.05)
           .catch(() => false);
+        signal?.throwIfAborted();
 
         if (!canNativeDecode) {
+          if (info && info.frames > this.config.hardMaxSeconds * 100) {
+            throw new Error('Visual frame count exceeds the animated WebP source limit.');
+          }
           const framesDir = path.join(tempDir, 'webp-frames');
           await fs.mkdir(framesDir, { recursive: true });
           const manifestPath = await extractAnimatedWebpToFfconcat(visualBytes, framesDir);
           if (manifestPath) {
             const mkvPath = path.join(tempDir, 'visual-normalized.mkv');
             await this.ffmpeg.run(
-              ['-f', 'concat', '-safe', '0', '-i', manifestPath, '-an', '-c:v', 'ffv1', '-pix_fmt', 'bgra', mkvPath],
+              [
+                '-f', 'concat', '-safe', '1', '-i', manifestPath,
+                '-an', '-t', String(this.config.maxSeconds),
+                '-vf', 'fps=24,scale=512:512:force_original_aspect_ratio=decrease',
+                '-threads', '2', '-c:v', 'ffv1', '-pix_fmt', 'bgra', mkvPath,
+              ],
               { signal, timeoutMs: 45_000 },
             );
             resolvedPath = mkvPath;
@@ -137,9 +153,15 @@ export class CompositionPipeline {
     }
 
     if (isAnimated && durationSec === null) {
-      const probed = await this.ffmpeg.probe(resolvedPath).catch(() => null);
-      const probedDur = Number(probed?.format?.duration || 0);
+      const probed = await this.ffmpeg.probe(resolvedPath, undefined, signal);
+      if (probed.streams?.some(({ width, height }) => width && height && width * height > MAX_VISUAL_PIXELS)) {
+        throw new Error('Visual dimensions exceed the maximum pixel count.');
+      }
+      const probedDur = Number(probed.format?.duration || 0);
       durationSec = Number.isFinite(probedDur) && probedDur > 0 ? probedDur : null;
+      if (durationSec && durationSec > this.config.hardMaxSeconds) {
+        throw new Error('Visual duration exceeds the source limit.');
+      }
     }
 
     return { visualPath: resolvedPath, visualKind: visualSniff.kind, isAnimated, durationSec };
@@ -175,6 +197,7 @@ export class CompositionPipeline {
     return this.audioProcessor.processAudio(audioInPath, oggOutPath, {
       ...(audioOptions ?? {}),
       maxDurationSec: this.config.maxSeconds,
+      maxSourceDurationSec: this.config.hardMaxSeconds,
       kbps: this.config.audioKbps,
       leadMs: this.config.audioLeadMs,
       maxAudioBytes: this.config.maxAudioBytes,
@@ -289,12 +312,12 @@ export class CompositionPipeline {
    * Produces a unified `EncodedSoundSticker` artifact for STATIC, ANIMATED, or SOUND stickers
    * cleanly separated from WhatsApp network transport.
    */
-  async processInternalSticker(req: ProcessStickerMediaRequest): Promise<{
+  async processInternalSticker(req: ProcessStickerMediaRequest, { visualOnly = false } = {}): Promise<{
     encodedSticker: EncodedSoundSticker;
     webpBuffer: Buffer;
     oggBuffer: Buffer | null;
   }> {
-    const hasAudio = Boolean(req.audioBytes && req.audioBytes.byteLength > 0);
+    const hasAudio = !visualOnly && Boolean(req.audioBytes && req.audioBytes.byteLength > 0);
     const protocolStrategy: SoundStickerProtocolStrategy =
       req.protocolStrategy ?? this.config.soundStickerProtocol;
 
@@ -326,7 +349,7 @@ export class CompositionPipeline {
     try {
       const prepared = await this.prepareVisualInput(tempDir, req.visualBytes, req.signal);
       let audioRes: ProcessedAudioResult | null = null;
-      if (prepared.visualKind === 'mp4' || prepared.visualKind === 'webm') {
+      if (!visualOnly && (prepared.visualKind === 'mp4' || prepared.visualKind === 'webm')) {
         audioRes = await this.prepareAudioInput(
           tempDir,
           null,

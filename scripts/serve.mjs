@@ -19,6 +19,25 @@ const securityHeaders = {
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'microphone=(self), camera=(), geolocation=()',
 };
+const prismaShutdowns = new WeakMap();
+const serverShutdowns = new WeakMap();
+
+export function closeDistributionServer(server) {
+  const existing = serverShutdowns.get(server);
+  if (existing) return existing;
+
+  const shutdown = (async () => {
+    if (server.listening) {
+      server.closeAllConnections?.();
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      });
+    }
+    await prismaShutdowns.get(server)?.();
+  })();
+  serverShutdowns.set(server, shutdown);
+  return shutdown;
+}
 
 export function createDistributionServer({ download, databaseUrl, prisma: externalPrisma, gatewayUrl = process.env.GATEWAY_URL || 'http://127.0.0.1:3001' } = {}) {
   const ownsPrisma = !externalPrisma && Boolean(databaseUrl);
@@ -30,14 +49,28 @@ export function createDistributionServer({ download, databaseUrl, prisma: extern
       const parsedUrl = new URL(request.url ?? '/', 'http://localhost');
       const pathname = decodeURIComponent(parsedUrl.pathname);
       if (pathname.startsWith('/gateway/')) {
-        const targetUrl = new URL(pathname.replace(/^\/gateway/, '') + parsedUrl.search, gatewayUrl);
+        const targetUrl = new URL(gatewayUrl);
+        targetUrl.pathname = pathname.slice('/gateway'.length);
+        targetUrl.search = parsedUrl.search;
+        const targetPath = targetUrl.pathname;
+        if (targetPath !== '/health' && targetPath !== '/ready' && !targetPath.startsWith('/api/')) {
+          response.writeHead(404).end();
+          return;
+        }
         const requester = targetUrl.protocol === 'https:' ? httpsRequest : httpRequest;
         const headers = { ...request.headers, host: targetUrl.host };
+        delete headers.cookie;
+        delete headers.forwarded;
+        delete headers['x-forwarded-for'];
+        delete headers['x-forwarded-host'];
+        delete headers['x-forwarded-proto'];
         const proxyReq = requester(
           targetUrl,
           { method: request.method, headers },
           proxyRes => {
-            response.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+            const proxyHeaders = { ...proxyRes.headers };
+            delete proxyHeaders['set-cookie'];
+            response.writeHead(proxyRes.statusCode ?? 502, proxyHeaders);
             proxyRes.pipe(response);
           },
         );
@@ -91,9 +124,7 @@ export function createDistributionServer({ download, databaseUrl, prisma: extern
       else createReadStream(file).on('error', error => response.destroy(error)).pipe(response);
     } catch { response.writeHead(400).end(); }
   });
-  server.on('close', () => {
-    if (ownsPrisma) void prisma.$disconnect().catch(() => undefined);
-  });
+  if (ownsPrisma) prismaShutdowns.set(server, () => prisma.$disconnect());
   return server;
 }
 

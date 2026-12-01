@@ -100,7 +100,7 @@ export function clearVaultSession() {
 export async function vaultRegister(input: { name: string; email: string; password: string; confirmPassword?: string }): Promise<AuthUser> {
   const name = input.name.trim();
   const email = input.email.trim().toLowerCase();
-  if (name.length < 2 || name.length > 80 || !EMAIL_RE.test(email) || email.length > 160 || input.password.length < 6 || input.password.length > 128) {
+  if (name.length < 2 || name.length > 80 || !EMAIL_RE.test(email) || email.length > 160 || input.password.length < 8 || input.password.length > 128) {
     throw new Error('7002');
   }
   if (input.confirmPassword !== undefined && input.password !== input.confirmPassword) {

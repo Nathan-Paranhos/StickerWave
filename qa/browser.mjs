@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
-import { createDistributionServer } from '../scripts/serve.mjs';
+import { closeDistributionServer, createDistributionServer } from '../scripts/serve.mjs';
 
 const files = fileURLToPath(new URL('./fixtures/', import.meta.url));
 const outputs = process.env.QA_OUTPUT_DIR
@@ -310,10 +310,10 @@ try {
   await page.goto(origin);
   await page.getByRole('link', { name: 'WhatsApp', exact: true }).first().click();
   await page.waitForURL(/\/whatsapp$/);
-  await page.getByText('Status e Endereço do Gateway WhatsApp').waitFor();
-  await page.getByText(/WhatsApp Web & App Desktop/).waitFor();
-  await checkA11y('Public /whatsapp config view accessibility');
-  console.log('PASS /whatsapp config navigation and cross-client compatibility guide accessible from UI');
+  await page.getByRole('heading', { name: 'Seu WhatsApp' }).waitFor();
+  await page.getByText('A conexão individual com WhatsApp está indisponível.', { exact: true }).waitFor();
+  await checkA11y('Unconfigured personal WhatsApp connection accessibility');
+  console.log('PASS /whatsapp shows the personal connection as unavailable when its gateway is not configured');
   
   await page.goto(origin + '/favorites');
   await page.getByRole('button', { name: 'Minha biblioteca' }).click();
@@ -433,6 +433,6 @@ try {
   throw error;
 } finally {
   await browser?.close();
-  await new Promise(resolve => server.close(resolve));
+  await closeDistributionServer(server);
   await rm(browserDbDir, { recursive: true, force: true }).catch(() => undefined);
 }

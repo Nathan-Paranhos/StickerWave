@@ -62,12 +62,12 @@ export async function extractAnimatedWebpToFfconcat(webpBuffer: Buffer, outputDi
     const fileName = `frame-${String(i).padStart(4, '0')}.webp`;
     const filePath = path.join(outputDir, fileName);
     await fs.writeFile(filePath, frames[i]!.frameBuffer);
-    lines.push(`file '${filePath.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`);
+    lines.push(`file '${fileName}'`);
     lines.push(`duration ${(frames[i]!.durationMs / 1000).toFixed(3)}`);
   }
   // FFconcat requires repeating the last frame without duration to preserve its display interval cleanly
-  const lastPath = path.join(outputDir, `frame-${String(frames.length - 1).padStart(4, '0')}.webp`);
-  lines.push(`file '${lastPath.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`);
+  const lastFileName = `frame-${String(frames.length - 1).padStart(4, '0')}.webp`;
+  lines.push(`file '${lastFileName}'`);
 
   const manifestPath = path.join(outputDir, 'frames.ffconcat');
   await fs.writeFile(manifestPath, lines.join('\n'), 'utf8');

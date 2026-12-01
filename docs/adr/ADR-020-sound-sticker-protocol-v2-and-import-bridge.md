@@ -1,8 +1,14 @@
 # ADR-020: Protocolo Dual de Figurinhas Sonoras (Envelope 134 / Campo 26), EXIF 0x5741 e Bridge de Importação
 
-- **Status:** Aceito (implementado em código e verificado em testes automatizados; validação em aparelho físico WhatsApp bloqueada por ausência de pareamento QR humano).
+- **Status:** Implementação experimental em código; serialização e mídia verificadas localmente, mas aceitação/entrega/reprodução em WhatsApp real não comprovadas.
 - **Data:** 2026-11-26
 - **Autor:** Nathan Paranhos (`https://nathan-paranhos.com.br/`)
+
+> Esta ADR descreve a estratégia de protocolo e a ponte de importação que
+> originaram o gateway. O envio web atual também tem uma rota de sessão
+> individual por usuário; o fluxo legado de bot central é separado. Consulte
+> [estado atual](../engineering/CURRENT_STATE.md) e
+> [rastreabilidade](../engineering/REQUIREMENTS_TRACEABILITY.md).
 
 ## Contexto
 
@@ -17,9 +23,14 @@ Na evolução do StickerWave para motor completo de figurinhas estáticas, anima
 1. Adotar arquitetura **dual-strategy** configurável (`SOUND_STICKER_PROTOCOL=envelope-134` por padrão, mantendo `sticker-26` como alternativa) em `sound-sticker-protocol.ts`, instalando hooks idempotentes de `create`/`encode`/`decode` em memória sem tocar em `node_modules`.
 2. Extrair motor dedicado de metadados EXIF `0x5741` (`webp-exif.ts`) e validador formal (`sticker-validator.ts`), promovendo imagens estáticas pareadas com áudio para 1-frame animado WebP quando dentro do orçamento de 500 KB.
 3. Introduzir endpoints canônicos (`/api/stickers/process`, `/api/stickers/add-to-whatsapp`, aliases `/api/whatsapp/*` e `/api/stickers/*`) servidos junto com `/api/v1/*`.
-4. Implementar `StickerImportBridge` reportando honestamente limitações de navegador/Android/iOS, fornecendo manifestos `WhatsApp/stickers` válidos para estáticas/animadas e roteando figurinhas sonoras para entrega direta via gateway quando conectado (`ENABLE_WA_BOT=true`).
+4. Implementar `StickerImportBridge` reportando limitações do navegador/Android/iOS, fornecendo manifestos `WhatsApp/stickers` para figurinhas convencionais e mantendo o envio sonoro experimental, separado do fluxo de importação de packs.
 
 ## Consequências
 
-- Positivas: geração, metadados EXIF, validação SHA-256 e serialização de envelope 134 funcionam de ponta a ponta sem apps terceiros (Sticker Maker / Sticker.ly) e com total cobertura de testes automatizados.
+- Positivas: geração, metadados EXIF, validação SHA-256 e serialização local do envelope 134 são exercitadas sem apps terceiros.
 - Riscos/Mitigações: envio real ao WhatsApp depende de conta dedicada em servidor onde `ENABLE_WA_BOT=true`; em produção pública (`stickerwave.onrender.com`), mantém-se `ENABLE_WA_BOT=false` para não transformar nenhuma conta pessoal em bot público.
+
+**Limite de evidência:** a expressão “de ponta a ponta” acima refere-se ao
+pipeline local e às rotas com doubles. Não comprova entrega ou reprodução no
+WhatsApp. O bot central é legado; não o habilite como substituto das sessões
+individuais.

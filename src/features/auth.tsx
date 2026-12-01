@@ -28,7 +28,7 @@ function PasswordField({
         type={visible ? 'text' : 'password'}
         autoComplete={autoComplete}
         required
-        minLength={6}
+        minLength={8}
         maxLength={128}
         aria-describedby={hasNote ? noteId : undefined}
         value={value}
@@ -72,7 +72,7 @@ export function AuthScreen({ nextPath = '/studio', initialMode = 'register' }: {
     setNotice(undefined);
     const trimmedEmail = email.trim();
     const trimmedName = name.trim();
-    if (!trimmedEmail || password.length < (mode === 'register' ? 6 : 1) || (mode === 'register' && trimmedName.length < 2)) {
+    if (!trimmedEmail || password.length < (mode === 'register' ? 8 : 1) || (mode === 'register' && trimmedName.length < 2)) {
       setNotice('7002');
       return;
     }

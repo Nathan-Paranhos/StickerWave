@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { createDistributionServer } from '../scripts/serve.mjs';
-import { handleWebApiRequest, runGatewayKeepalive } from '../server/api.mjs';
+import { closeDistributionServer, createDistributionServer } from '../scripts/serve.mjs';
+import { handleApiCore, handleWebApiRequest, runGatewayKeepalive } from '../server/api.mjs';
 import { createBlobsStore } from '../server/stores.mjs';
 
 function createMemoryBlobs() {
@@ -53,7 +54,7 @@ test('auth, sessions, optimistic concurrency and multi-user isolation work via P
   const dbPath = join(dir, 'test.db').replace(/\\/g, '/');
   const server = createDistributionServer({ databaseUrl: `file:${dbPath}` });
   t.after(async () => {
-    await new Promise(resolve => server.close(resolve));
+    await closeDistributionServer(server);
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   });
   server.listen(0, '127.0.0.1');
@@ -246,76 +247,65 @@ test('Netlify Web API handler and Blobs store handle auth, rewritten paths, proj
   assert.deepEqual((await (await callApi('/api/projects', { headers: { Cookie: cookieClara } })).json()).projects, []);
   assert.deepEqual(await (await callApi('/api/favorites', { headers: { Cookie: cookieClara } })).json(), { favorites: [] });
 
-  // Gateway configuration route: SSRF guard + live admin secret verification + Blobs persistence
-  const initialGw = await callApi('/api/gateway/config');
-  assert.equal(initialGw.status, 200);
-  assert.deepEqual(await initialGw.json(), { gatewayUrl: null, source: 'none' });
+});
 
-  const ssrfGw = await callApi('/api/gateway/config', {
+test('login attempts are rate limited by client and account identifier', async () => {
+  const store = createBlobsStore(createMemoryBlobs());
+  const weakRegistration = await handleApiCore({
+    method: 'POST',
+    pathname: '/api/auth/register',
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    bodyText: JSON.stringify({ name: 'Weak Password', email: 'weak@example.test', password: 'seven77' }),
+    requestUrl: 'https://stickerwave.example/api/auth/register',
+    clientIp: '203.0.113.176',
+    store,
+  });
+  assert.equal(weakRegistration.status, 400);
+
+  const request = () => handleApiCore({
+    method: 'POST',
+    pathname: '/api/auth/login',
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    bodyText: JSON.stringify({ email: 'rate-limit@example.test', password: 'incorrect-password' }),
+    requestUrl: 'https://stickerwave.example/api/auth/login',
+    clientIp: '203.0.113.177',
+    store,
+  });
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    assert.equal((await request()).status, 401);
+  }
+  const limited = await request();
+  assert.equal(limited.status, 429);
+  assert.ok(Number(limited.headers['Retry-After']) > 0);
+});
+
+test('Cloud media discovery reads only operator configuration and rejects browser writes', async (t) => {
+  const blobs = createMemoryBlobs();
+  await blobs.setJSON('config/whatsapp-gateway', { gatewayUrl: 'https://legacy.example.com' });
+  const store = createBlobsStore(blobs);
+  const gatewayConfigUrl = 'https://stickerwave.netlify.app/api/gateway/config';
+  const readConfig = () => handleWebApiRequest(new Request(gatewayConfigUrl), store);
+  const updateConfig = () => handleWebApiRequest(new Request(gatewayConfigUrl, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', Origin: 'https://stickerwave.netlify.app' },
-    body: JSON.stringify({ gatewayUrl: 'https://169.254.169.254', adminSecret: 'admin-secret-123' }),
+    body: JSON.stringify({ gatewayUrl: 'https://other.example.com', adminSecret: 'synthetic-test-value' }),
+  }), store);
+  const outbound = t.mock.method(globalThis, 'fetch', () => {
+    throw new Error('Gateway configuration must not initiate outbound requests');
   });
-  assert.equal(ssrfGw.status, 400);
-
-  const nonHttpsOnProd = await callApi('/api/gateway/config', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', Origin: 'https://stickerwave.netlify.app' },
-    body: JSON.stringify({ gatewayUrl: 'http://127.0.0.1:3001', adminSecret: 'admin-secret-123' }),
-  });
-  assert.equal(nonHttpsOnProd.status, 400);
-
-  // Local HTTP gateway verification with live mock auth verifier
-  const { createServer } = await import('node:http');
-  const mockGw = createServer((req, res) => {
-    if (req.method === 'POST' && req.url === '/api/v1/admin/whatsapp/auth/verify') {
-      const ok = req.headers.authorization === 'Bearer valid-admin-secret';
-      res.writeHead(ok ? 200 : 401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ authenticated: ok }));
-      return;
-    }
-    res.writeHead(404).end();
-  });
-  mockGw.listen(0, '127.0.0.1');
-  await once(mockGw, 'listening');
+  const previous = process.env.WHATSAPP_GATEWAY_URL;
   try {
-    const mockOrigin = `http://127.0.0.1:${mockGw.address().port}`;
-    const callLocalApi = (path: string, init: RequestInit = {}) =>
-      handleWebApiRequest(new Request(`http://127.0.0.1:4173${path}`, init), store);
-
-    const badSecretPut = await callLocalApi('/api/gateway/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4173' },
-      body: JSON.stringify({ gatewayUrl: mockOrigin, adminSecret: 'wrong-secret' }),
-    });
-    assert.equal(badSecretPut.status, 401);
-
-    const goodSecretPut = await callLocalApi('/api/gateway/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4173' },
-      body: JSON.stringify({ gatewayUrl: mockOrigin, adminSecret: 'valid-admin-secret' }),
-    });
-    assert.equal(goodSecretPut.status, 200);
-    assert.deepEqual(await (await callLocalApi('/api/gateway/config')).json(), {
-      gatewayUrl: mockOrigin,
-      source: 'store',
-    });
-
-    // When WHATSAPP_GATEWAY_URL env is configured, PUT /api/gateway/config rejects tampering with 403
-    const prevEnvUrl = process.env.WHATSAPP_GATEWAY_URL;
-    process.env.WHATSAPP_GATEWAY_URL = 'https://stickerwave.onrender.com';
-    try {
-      const lockedPut = await callLocalApi('/api/gateway/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4173' },
-        body: JSON.stringify({ gatewayUrl: mockOrigin, adminSecret: 'valid-admin-secret' }),
-      });
-      assert.equal(lockedPut.status, 403);
-    } finally {
-      if (prevEnvUrl === undefined) delete process.env.WHATSAPP_GATEWAY_URL;
-      else process.env.WHATSAPP_GATEWAY_URL = prevEnvUrl;
-    }
+    delete process.env.WHATSAPP_GATEWAY_URL;
+    assert.deepEqual(await (await readConfig()).json(), { gatewayUrl: null, source: 'none' });
+    assert.equal((await updateConfig()).status, 403);
+    process.env.WHATSAPP_GATEWAY_URL = 'https://cloud.example.com/';
+    assert.deepEqual(await (await readConfig()).json(), { gatewayUrl: 'https://cloud.example.com', source: 'env' });
+    assert.equal((await updateConfig()).status, 403);
+    assert.equal(outbound.mock.callCount(), 0);
   } finally {
-    await new Promise(resolve => mockGw.close(resolve));
+    if (previous === undefined) delete process.env.WHATSAPP_GATEWAY_URL;
+    else process.env.WHATSAPP_GATEWAY_URL = previous;
   }
 });
 
@@ -324,8 +314,7 @@ test('Netlify scheduled gateway-keepalive skips invalid/unconfigured targets and
   assert.equal(keepaliveMod.config?.schedule, '*/10 * * * *');
   assert.equal(typeof keepaliveMod.default, 'function');
 
-  const emptyStore = createBlobsStore(createMemoryBlobs());
-  assert.deepEqual(await runGatewayKeepalive({ store: emptyStore, env: {} }), {
+  assert.deepEqual(await runGatewayKeepalive({ env: {} }), {
     ok: true,
     skipped: true,
     reason: 'unconfigured',
@@ -340,31 +329,22 @@ test('Netlify scheduled gateway-keepalive skips invalid/unconfigured targets and
     { ok: true, skipped: true, reason: 'invalid_gateway_url' },
   );
 
-  // Store fallback when WHATSAPP_GATEWAY_URL env is empty
-  await emptyStore.setGatewayConfig({
-    gatewayUrl: 'https://blobs-gateway.onrender.com',
-    updatedAt: new Date().toISOString(),
-  });
-  const seenTargets: string[] = [];
-  const storeRes = await runGatewayKeepalive({
-    store: emptyStore,
-    env: {},
-    fetchImpl: (async (url: string) => {
-      seenTargets.push(url);
+  const configured = await runGatewayKeepalive({
+    env: { WHATSAPP_GATEWAY_URL: 'https://cloud.example.com/' },
+    fetchImpl: (async (url: string, options: RequestInit) => {
+      assert.equal(url, 'https://cloud.example.com/health');
+      assert.equal(options.redirect, 'error');
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch,
   });
-  assert.deepEqual(seenTargets, ['https://blobs-gateway.onrender.com/health']);
-  assert.deepEqual(storeRes, {
+  assert.deepEqual(configured, {
     ok: true,
     skipped: false,
     status: 200,
-    targetHost: 'blobs-gateway.onrender.com',
+    targetHost: 'cloud.example.com',
   });
 
-  // Env var takes precedence + offline resilience
   const envFail = await runGatewayKeepalive({
-    store: emptyStore,
     env: { WHATSAPP_GATEWAY_URL: 'https://stickerwave-gateway.onrender.com/' },
     fetchImpl: (async () => {
       throw new Error('ECONNREFUSED');
@@ -376,4 +356,46 @@ test('Netlify scheduled gateway-keepalive skips invalid/unconfigured targets and
     targetHost: 'stickerwave-gateway.onrender.com',
     error: 'ECONNREFUSED',
   });
+});
+
+test('Legacy gateway proxy forwards only public gateway routes and keeps app cookies private', async (t) => {
+  const requests: { url?: string; cookie?: string; authorization?: string }[] = [];
+  const gateway = createServer((request, response) => {
+    requests.push({ url: request.url, cookie: request.headers.cookie, authorization: request.headers.authorization });
+    response.writeHead(200, { 'Set-Cookie': 'gateway_test=synthetic' }).end('gateway');
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  const gatewayAddress = gateway.address();
+  assert.ok(gatewayAddress && typeof gatewayAddress !== 'string');
+  const temp = await mkdtemp(join(tmpdir(), 'stickerwave-proxy-'));
+  const web = createDistributionServer({
+    databaseUrl: `file:${join(temp, 'proxy.db')}`,
+    gatewayUrl: `http://127.0.0.1:${gatewayAddress.port}`,
+  });
+  web.listen(0, '127.0.0.1');
+  await once(web, 'listening');
+  t.after(async () => {
+    await Promise.all([
+      closeDistributionServer(web),
+      new Promise(resolve => gateway.close(resolve)),
+    ]);
+    await rm(temp, { recursive: true, force: true });
+  });
+
+  const webAddress = web.address();
+  assert.ok(webAddress && typeof webAddress !== 'string');
+  const base = `http://127.0.0.1:${webAddress.port}`;
+  const result = await fetch(`${base}/gateway/api/v1/capabilities?format=webp`, {
+    headers: { Cookie: 'sw_session=synthetic', Authorization: 'Bearer synthetic-gateway-token' },
+  });
+  assert.equal(result.status, 200);
+  assert.equal(await result.text(), 'gateway');
+  assert.equal(result.headers.get('set-cookie'), null);
+  assert.equal((await fetch(`${base}/gateway/internal/user-whatsapp/status`)).status, 404);
+  assert.deepEqual(requests, [{
+    url: '/api/v1/capabilities?format=webp',
+    cookie: undefined,
+    authorization: 'Bearer synthetic-gateway-token',
+  }]);
 });

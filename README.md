@@ -1,6 +1,6 @@
 # StickerWave
 
-Estúdio web local para criar composições de mídia com som. Desenvolvido por [Nathan Paranhos](https://nathan-paranhos.com.br/). O beta inclui o site de entrada em português e inglês, editor com até oito camadas e quatro faixas, catálogo com 120 efeitos, favoritos, biblioteca pessoal, PWA, Wavi 3D e integração nativa/cloud de figurinhas com áudio.
+Estúdio web local para criar composições de mídia com som. Desenvolvido por [Nathan Paranhos](https://nathan-paranhos.com.br/). O beta inclui o site de entrada em português e inglês, editor com até oito camadas e quatro faixas, catálogo com 120 efeitos, favoritos, biblioteca pessoal, PWA, Wavi 3D e uma integração experimental com WhatsApp ainda sem homologação de envio sonoro em aparelho.
 
 ## Abrir o pacote
 
@@ -45,34 +45,43 @@ Para regenerar os 120 sons, execute `python scripts/generate-sounds.py`. A opç�
 
 Leia o [SDD](docs/SDD.md), a [arquitetura do WhatsApp Gateway](docs/architecture/whatsapp-gateway.md), o [protocolo de figurinhas sonoras](docs/protocol/sound-stickers.md), o [relatório de validação](qa/VALIDACAO.md), o [relatório de compatibilidade WhatsApp](docs/testing/compatibility-report.md) e os [avisos de licença](THIRD_PARTY_NOTICES.md).
 
-## StickerWave WhatsApp Gateway & Core (Figurinhas Sonoras)
+## Integração com WhatsApp: estado e limites
 
-O serviço isolado em `apps/whatsapp-gateway` implementa o núcleo multimídia via FFmpeg/FFprobe (`libwebp` + `libopus`), injeção de metadados WebP EXIF `0x5741` com `sound-sha256` (`webp-exif.ts`), validação formal (`sticker-validator.ts`), ponte por plataforma (`sticker-import-bridge.ts`) e envio via Baileys com suporte dual ao protocolo (`envelope-134` padrão e fallback `sticker-26`), além das rotas `/api/stickers/process`, `/api/stickers/add-to-whatsapp`, `/api/v1/media/convert` e `/api/stickers/send`. Read more in [ADR-020](docs/adr/ADR-020-sound-sticker-protocol-v2-and-import-bridge.md) and [docs/protocol/sound-stickers.md](docs/protocol/sound-stickers.md).
+O editor e o processamento local continuam utilizáveis sem vincular uma conta
+WhatsApp. A implementação de sessão hospedada é por usuário autenticado; não
+use um número central compartilhado como substituto.
+
+`apps/whatsapp-gateway` reúne o processamento FFmpeg/FFprobe, armazenamento de
+sessão cifrado, provider Baileys e rotas de sessão individual. O vínculo web
+depende de um serviço persistente Linux com armazenamento seguro e das flags
+`ENABLE_WA_USER_SESSIONS` e `ENABLE_EXPERIMENTAL_WA_SOUND_SEND`, ambas
+desabilitadas por padrão. O frontend Netlify não mantém a conexão WebSocket do
+WhatsApp por conta própria.
+
+O formato de figurinha sonora é experimental. Testes automatizados comprovam
+conversão e serialização, não aceitação pelo WhatsApp, recebimento, reprodução
+ao toque, favorito ou encaminhamento. Não habilite o envio para usuários até
+homologar esses comportamentos com contas de teste autorizadas; consulte
+[pesquisa e roteiro da PoC](docs/engineering/SOUND_STICKER_RESEARCH.md) e
+[prontidão de produção](docs/engineering/PRODUCTION_READINESS.md).
+
+`apps/local-gateway` é uma opção de desenvolvimento/privacidade que usa
+Chromium local e `whatsapp-web.js`. Não é requisito da interface web e não
+envia áudio embutido nativamente: sua alternativa de áudio é uma mensagem
+separada ou vídeo, sempre com indicação explícita.
+
+### Desenvolvimento e validação dos gateways
 
 ```sh
-# 1) Configurar variáveis do gateway
-cp apps/whatsapp-gateway/.env.example apps/whatsapp-gateway/.env
-
-# 2) Executar gateway localmente (porta 3001)
-npm --prefix apps/whatsapp-gateway install
-npm --prefix apps/whatsapp-gateway run dev
-
-# 3) Testar protocolo, mídia FFmpeg, API, segurança e browser E2E
+npm --prefix apps/whatsapp-gateway ci
 npm --prefix apps/whatsapp-gateway test
-node qa/whatsapp-gateway.browser.mjs
+npm --prefix apps/local-gateway ci
+npm --prefix apps/local-gateway test
 ```
 
-Para subir em produção via Docker:
-
-```sh
-docker compose up -d --build
-```
-
-### Conectar o site publicado no Netlify ao Gateway
-
-O Netlify hospeda o frontend estático (`dist/`) e funções serverless (`/api/*`), não mantendo WebSocket contínuo do Baileys. Para ativar o botão **Enviar no WhatsApp** em `https://stickerwave.netlify.app`:
-
-1. Suba `apps/whatsapp-gateway` em um host com Docker e disco persistente (Render usando [render.yaml](apps/whatsapp-gateway/render.yaml), Railway, Fly.io ou VPS HTTPS) — ou exponha localmente com Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:3001`).
-2. Abra `/whatsapp` no site, informe a URL HTTPS do Gateway + seu `GATEWAY_ADMIN_SECRET` e marque **Publicar esta URL para todos os usuários do site** (ou defina `WHATSAPP_GATEWAY_URL` nas variáveis de ambiente do Netlify).
-3. Conecte o número central do bot pelo QR Code em `/whatsapp`.
-4. A função agendada [gateway-keepalive.mjs](netlify/functions/gateway-keepalive.mjs) (`*/10 * * * *` em produção) consulta `GET <WHATSAPP_GATEWAY_URL>/health` automaticamente para evitar hibernação por inatividade de 15 min no plano Free do Render (observando os limites do Render Free: 750h/mês por workspace e disco efêmero sem `/data` persistente em reinícios/redeploys).
+O Docker Compose é uma configuração local de validação, não uma autorização
+para deploy público. Veja [arquitetura atual](docs/engineering/CURRENT_STATE.md),
+[auditoria](docs/engineering/AUDIT.md), [rastreabilidade](docs/engineering/REQUIREMENTS_TRACEABILITY.md)
+e [gates de produção](docs/engineering/PRODUCTION_READINESS.md). Nenhum envio
+real ou deploy deve ser declarado concluído sem evidência descrita nesses
+documentos.

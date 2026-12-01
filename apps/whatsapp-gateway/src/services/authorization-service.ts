@@ -44,26 +44,20 @@ export class AuthorizationService {
   getStatus(e164: string): RecipientAuthorizationStatusResponse {
     const devAuto = this.config.autoAuthorizeDevNumbers.has(e164);
     const row = this.db.getAuthorizationByE164(e164);
-    const botDigits = this.getBotPhoneDigits() || this.config.waBotPhoneHint || null;
 
-    const validPending =
+    const pendingExpiresAt =
       row?.pending_code &&
       row.pending_expires_at &&
       new Date(row.pending_expires_at).getTime() > Date.now()
-        ? row.pending_code
+        ? row.pending_expires_at
         : null;
-
-    const link = validPending ? buildWaMeAuthorizeUrl(botDigits, validPending) : { url: null, message: null };
 
     return {
       e164,
       masked: maskPhone(e164),
       authorized: devAuto || Boolean(row?.authorized),
       authorizedAt: devAuto ? row?.authorized_at ?? new Date().toISOString() : row?.authorized_at ?? null,
-      pendingChallengeCode: validPending,
-      pendingExpiresAt: validPending ? row?.pending_expires_at ?? null : null,
-      waMeUrl: link.url,
-      prefilledMessage: link.message,
+      pendingExpiresAt,
     };
   }
 
@@ -101,15 +95,13 @@ export class AuthorizationService {
     });
 
     const { url, message } = buildWaMeAuthorizeUrl(botDigits, code);
-    this.db.recordAuditEvent('auth.challenge_created', record.e164_masked, code);
+    this.db.recordAuditEvent('auth.challenge_created', record.e164_masked, 'CHALLENGE_CREATED');
 
     return {
       validation,
       challenge: {
         challengeId,
         recipientMasked: record.e164_masked,
-        e164,
-        code,
         expiresAt,
         authorized: Boolean(record.authorized),
         botNumberConfigured: Boolean(botDigits),
@@ -151,10 +143,14 @@ export class AuthorizationService {
         matchedHash = hashRecipientE164(senderE164);
       }
     }
+    if (!matchedHash) {
+      this.logger.warn('Recipient authorization message lacked a verifiable phone identity.');
+      return { confirmed: false };
+    }
 
     const updated = this.db.confirmChallengeByCode(code, matchedHash);
     if (!updated) {
-      this.logger.warn('Recipient authorization code mismatch or expired.', { code });
+      this.logger.warn('Recipient authorization code mismatch or expired.');
       return { confirmed: false };
     }
 
@@ -164,22 +160,6 @@ export class AuthorizationService {
       confirmed: true,
       code,
       replyText: 'StickerWave: seu número foi autorizado para receber figurinhas sonoras neste WhatsApp.',
-    };
-  }
-
-  /**
-   * Allows explicit confirmation via admin/code challenge when matching E.164 and valid active code
-   * (e.g., automated integration test or user submitting code received from bot challenge).
-   */
-  confirmByPhoneAndCode(e164: string, code: string): { confirmed: boolean; status: RecipientAuthorizationStatusResponse } {
-    const hash = hashRecipientE164(e164);
-    const updated = this.db.confirmChallengeByCode(code, hash);
-    if (updated) {
-      this.db.recordAuditEvent('auth.recipient_confirmed_code', updated.e164_masked, 'CODE_OK');
-    }
-    return {
-      confirmed: Boolean(updated),
-      status: this.getStatus(e164),
     };
   }
 

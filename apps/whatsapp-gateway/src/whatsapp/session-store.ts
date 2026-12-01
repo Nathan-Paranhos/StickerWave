@@ -51,6 +51,7 @@ function sanitizeFileKey(fileKey: string): string {
 export class EncryptedSessionStore {
   private readonly encKey: Buffer;
   private readonly locks = new Map<string, Promise<unknown>>();
+  private generation = 0;
 
   constructor(
     public readonly sessionDir: string,
@@ -63,9 +64,10 @@ export class EncryptedSessionStore {
     const prev = this.locks.get(key) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(fn);
     this.locks.set(key, next);
-    void next.finally(() => {
+    const release = () => {
       if (this.locks.get(key) === next) this.locks.delete(key);
-    });
+    };
+    void next.then(release, release);
     return next;
   }
 
@@ -79,16 +81,22 @@ export class EncryptedSessionStore {
     return resolved;
   }
 
-  private async writeRecord(logicalKey: string, value: unknown): Promise<void> {
-    await fs.mkdir(this.sessionDir, { recursive: true });
+  private async writeRecord(logicalKey: string, value: unknown, generation: number): Promise<void> {
+    if (generation !== this.generation) return;
     const target = this.recordPath(logicalKey);
     const tempTarget = `${target}.tmp-${process.pid}-${Date.now()}`;
     const serialized = JSON.stringify(value, BufferJSON.replacer);
     const encrypted = encryptText(serialized, this.encKey);
 
     await this.withLock(logicalKey, async () => {
-      await fs.writeFile(tempTarget, encrypted, { mode: 0o600 });
-      await fs.rename(tempTarget, target);
+      if (generation !== this.generation) return;
+      await fs.mkdir(this.sessionDir, { recursive: true, mode: 0o700 });
+      try {
+        await fs.writeFile(tempTarget, encrypted, { mode: 0o600 });
+        await fs.rename(tempTarget, target);
+      } finally {
+        await fs.rm(tempTarget, { force: true });
+      }
     });
   }
 
@@ -124,6 +132,8 @@ export class EncryptedSessionStore {
   }
 
   async clearSession(): Promise<void> {
+    this.generation += 1;
+    await Promise.allSettled(this.locks.values());
     await fs.rm(this.sessionDir, { recursive: true, force: true });
   }
 
@@ -131,7 +141,7 @@ export class EncryptedSessionStore {
     state: AuthenticationState;
     saveCreds: () => Promise<void>;
   }> {
-    await fs.mkdir(this.sessionDir, { recursive: true });
+    const generation = this.generation;
     const creds = (await this.readRecord<AuthenticationCreds>('creds')) || initAuthCreds();
 
     return {
@@ -140,6 +150,7 @@ export class EncryptedSessionStore {
         keys: {
           get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
             const result: { [id: string]: SignalDataTypeMap[T] } = {};
+            if (generation !== this.generation) return result;
             await Promise.all(
               ids.map(async (id) => {
                 let value = await this.readRecord<SignalDataTypeMap[T]>(`${type}:${id}`);
@@ -156,6 +167,7 @@ export class EncryptedSessionStore {
             return result;
           },
           set: async (data: SignalDataSet) => {
+            if (generation !== this.generation) return;
             const tasks: Promise<void>[] = [];
             for (const category of Object.keys(data) as Array<keyof SignalDataSet>) {
               const bucket = data[category];
@@ -163,7 +175,7 @@ export class EncryptedSessionStore {
               for (const [id, value] of Object.entries(bucket)) {
                 const key = `${category}:${id}`;
                 if (value) {
-                  tasks.push(this.writeRecord(key, value));
+                  tasks.push(this.writeRecord(key, value, generation));
                 } else {
                   tasks.push(this.deleteRecord(key));
                 }
@@ -174,7 +186,7 @@ export class EncryptedSessionStore {
         },
       },
       saveCreds: async () => {
-        await this.writeRecord('creds', creds);
+        await this.writeRecord('creds', creds, generation);
       },
     };
   }

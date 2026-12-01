@@ -6,13 +6,18 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.22.3
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/whatsapp-gateway/package-lock.json
+            apps/local-gateway/package-lock.json
       - run: npm ci
       - run: npx prisma generate
       - run: npm test
@@ -21,5 +26,40 @@ jobs:
       - run: npm run build
       - run: npm run test:dist
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Build and verify Cloud Media and hosted WhatsApp gateway
+        run: |
+          npm --prefix apps/whatsapp-gateway ci
+          npm --prefix apps/whatsapp-gateway run build
+          npm --prefix apps/whatsapp-gateway test
+      - name: Build and verify local gateway without live WhatsApp
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          SKIP_CHROMIUM_TEST: '1'
+        run: |
+          npm --prefix apps/local-gateway ci
+          npm --prefix apps/local-gateway run build
+          npm --prefix apps/local-gateway test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
+      - name: Audit critical production dependencies
+        run: |
+          npm audit --omit=dev --audit-level=critical
+          npm --prefix apps/whatsapp-gateway audit --omit=dev --audit-level=critical
+          npm --prefix apps/local-gateway audit --omit=dev --audit-level=critical
+      - name: Smoke-test Linux gateway container
+        run: |
+          docker build -f apps/whatsapp-gateway/Dockerfile -t stickerwave-gateway:ci .
+          admin_key="$(openssl rand -hex 32)"
+          session_key="$(openssl rand -hex 32)"
+          trap 'docker rm -fv stickerwave-gateway-ci >/dev/null 2>&1 || true' EXIT
+          docker run --detach --name stickerwave-gateway-ci --network none --read-only \
+            --mount type=volume,dst=/data --tmpfs /tmp:size=536870912,mode=1777 --memory 1g --cpus 2 --pids-limit 256 \
+            --env GATEWAY_ADMIN_SECRET="$admin_key" --env GATEWAY_SESSION_SECRET="$session_key" \
+            --env ENABLE_WA_BOT=false --env ENABLE_WA_USER_SESSIONS=false stickerwave-gateway:ci
+          for attempt in {1..40}; do
+            if docker exec stickerwave-gateway-ci node -e 'fetch("http://127.0.0.1:3001/ready").then(r=>process.exit(r.ok?0:1),()=>process.exit(1))'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1

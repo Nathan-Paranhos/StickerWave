@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+.wwebjs_auth/
+.wwebjs_cache/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+gateway.config.json
+*.config.json

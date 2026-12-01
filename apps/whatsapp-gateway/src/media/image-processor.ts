@@ -77,7 +77,7 @@ export class ImageProcessor {
     const filter = buildStaticFilter(size, options.shapeOptions);
 
     // Inspect source first with FFprobe so malformed/truncated images fail early cleanly.
-    const probed = await this.ffmpeg.probe(inputPath);
+    const probed = await this.ffmpeg.probe(inputPath, undefined, options.signal);
     const videoStream = probed.streams?.find((s) => s.codec_type === 'video');
     if (!videoStream || !videoStream.width || !videoStream.height) {
       throw new Error('Static image has no readable pixel stream.');
